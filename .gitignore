@@ -31,3 +31,7 @@ node_modules/
 keystore.properties
 *.apk
 *.aab
+.nova*-backup/
+*.env
+.env.*
+!.env.example
