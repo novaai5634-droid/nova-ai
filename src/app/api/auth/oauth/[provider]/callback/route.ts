@@ -91,7 +91,14 @@ export async function GET(req: Request, { params }: Ctx) {
         .onConflictDoNothing();
     }
 
-    await createSession(userId);
+    const sessionToken = await createSession(userId);
+
+    const fromApp = jar.get("nova_app_oauth")?.value === "1";
+    if (fromApp) {
+      jar.delete("nova_app_oauth");
+      return NextResponse.redirect(new URL(`/app-auth?t=${encodeURIComponent(sessionToken)}`, url.origin));
+    }
+
     return NextResponse.redirect(new URL("/", url.origin));
   } catch {
     return fail("server");

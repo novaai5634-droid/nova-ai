@@ -18,6 +18,17 @@ export async function GET(req: Request, { params }: Ctx) {
   const jar = await cookies();
   const link = url.searchParams.get("link") === "1";
 
+  // التطبيق كيحل هاد المسار فـ المتصفّح — نعلّمو باش الـ callback يرجّع التوكن للتطبيق
+  if (url.searchParams.get("app") === "1") {
+    jar.set("nova_app_oauth", "1", {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 600,
+    });
+  }
+
   if (link) {
     const user = await getCurrentUser();
     if (!user) return NextResponse.redirect(new URL("/", url.origin));
