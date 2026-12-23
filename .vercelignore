@@ -1,0 +1,8 @@
+node_modules
+.next
+.nova*-backup
+android
+training
+*.keystore
+*.jks
+keystore.properties

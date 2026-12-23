@@ -37,3 +37,4 @@ keystore.properties
 !.env.example
 *.bak
 *.bak[0-9]*
+!public/download/*.apk

@@ -3,7 +3,7 @@ import type { Metadata } from "next";
 
 export const metadata: Metadata = {
   title: "تحميل Nova AI — نسخة أندرويد",
-  description: "حمّل تطبيق Nova AI للأندرويد مباشرة (APK) — نسخة 1.0.0",
+  description: "حمّل تطبيق Nova AI للأندرويد مباشرة (APK) — نسخة 1.6.0",
 };
 
 export default function DownloadPage() {
@@ -19,9 +19,9 @@ export default function DownloadPage() {
             className="mx-auto rounded-2xl"
           />
           <h1 className="mt-4 text-2xl font-extrabold">Nova AI</h1>
-          <p className="mt-1 text-sm opacity-70">النسخة 1.0.0 · تطبيق أندرويد أصلي · أندرويد 7+</p>
+          <p className="mt-1 text-sm opacity-70">النسخة 1.6.0 · تطبيق أندرويد أصلي · أندرويد 7+</p>
           <a
-            href="/download/nova-ai-1.0.0.apk"
+            href="/download/nova-ai-1.6.0.apk"
             download
             className="mt-6 block rounded-2xl bg-gradient-to-r from-violet-600 to-cyan-500 px-6 py-4 text-lg font-bold text-white"
           >
