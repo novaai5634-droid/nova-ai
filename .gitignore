@@ -38,3 +38,4 @@ keystore.properties
 *.bak
 *.bak[0-9]*
 !public/download/*.apk
+.nova49-backup-*
