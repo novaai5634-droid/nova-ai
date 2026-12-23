@@ -9,6 +9,13 @@ export const metadata: Metadata = {
 export default function DownloadPage() {
   return (
     <main className="min-h-dvh bg-aurora px-5 py-10 text-slate-900 dark:text-slate-100">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html:
+            '{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Nova AI","alternateName":"Nova AI — ذكاء اصطناعي بالدارجة","operatingSystem":"Android 7.0+","applicationCategory":"ProductivityApplication","inLanguage":["ar","fr","en"],"softwareVersion":"1.6.0","fileSize":"4.8MB","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"downloadUrl":"https://nova-ai-omega-steel.vercel.app/download/nova-ai-1.6.0.apk","installUrl":"https://nova-ai-omega-steel.vercel.app/download","url":"https://nova-ai-omega-steel.vercel.app","publisher":{"@type":"Organization","name":"Nova AI"},"description":"مساعد ذكاء اصطناعي بالدارجة و العربية: دردشة، كتابة، ترجمة، تلخيص و رسم صور."}',
+        }}
+      />
       <div className="mx-auto max-w-md">
         <div className="rounded-3xl glass-panel p-6 text-center">
           <img
