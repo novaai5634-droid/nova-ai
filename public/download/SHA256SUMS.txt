@@ -1,1 +1,1 @@
-85463358f63a6e60542371a6fae904303b05ea8161ed0f42c4c3adc43a19fcb3 *nova-ai-1.8.0.apk
+e2dc2f03bccde1fbf73ea6ebf9e194a2e56c63dfc2ba2f006d566c0816b3ed73 *nova-ai-1.9.0.apk
