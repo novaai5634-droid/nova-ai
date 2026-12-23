@@ -12,6 +12,7 @@ const ERROR_KEYS: Record<string, string> = {
   network: "errNetwork",
   auth_email_taken: "authEmailTaken",
   auth_bad_credentials: "authBadCredentials",
+  auth_fields_missing: "authBadCredentials",
   auth_password_short: "authPasswordShort",
   auth_email_invalid: "authEmailInvalid",
   auth_name_short: "authNameShort",

@@ -3,23 +3,21 @@ import { db } from "@/db";
 import { users } from "@/db/schema";
 import { createSession, hashPassword, isEmail, normalizeEmail } from "@/lib/auth";
 import { DEFAULT_LOCALE, isLocale } from "@/lib/i18n";
+import { readBody } from "@/lib/read-body";
 
 export const dynamic = "force-dynamic";
 
-type Body = { name?: string; email?: string; password?: string; locale?: string; theme?: string };
-
 export async function POST(req: Request) {
-  let body: Body;
-  try {
-    body = (await req.json()) as Body;
-  } catch {
-    return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
-  }
+  // قراءة مرنة: JSON · form · multipart — بلا 400 bad_request
+  const body = await readBody(req);
 
   const name = (body.name ?? "").trim();
   const email = normalizeEmail(body.email ?? "");
   const password = body.password ?? "";
 
+  if (!name || !email || !password) {
+    return NextResponse.json({ errorCode: "auth_fields_missing" }, { status: 400 });
+  }
   if (name.length < 2 || name.length > 60) {
     return NextResponse.json({ errorCode: "auth_name_short" }, { status: 400 });
   }

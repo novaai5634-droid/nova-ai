@@ -34,11 +34,24 @@ export function AuthScreen({ onAuth }: { onAuth: (user: Me) => void }) {
     if (busy) return;
     setError("");
     setBusy(true);
+    // الجذر: كنقراو القيم من الـ DOM وقت الإرسال (ماشي من state) — باش ما تضيعش مع autofill / WebView
+    const formEl = event.currentTarget as unknown as HTMLFormElement | null;
+    const domVal = (field: string): string => {
+      if (!formEl) return "";
+      const el = formEl.elements.namedItem(field) as HTMLInputElement | null;
+      return el && typeof el.value === "string" ? el.value : "";
+    };
     try {
       const res = await fetch(`/api/auth/${mode}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, email, password, locale, theme }),
+        body: JSON.stringify({
+          name: domVal("name") || name,
+          email: domVal("email") || email,
+          password: domVal("password") || password,
+          locale,
+          theme,
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as { errorCode?: string; user?: Me };
       if (!res.ok || !data.user) {
@@ -144,6 +157,7 @@ export function AuthScreen({ onAuth }: { onAuth: (user: Me) => void }) {
                   <input
                     value={name}
                     onChange={(e) => setName(e.target.value)}
+                    name="name"
                     autoComplete="name"
                     required
                     minLength={2}
@@ -160,6 +174,7 @@ export function AuthScreen({ onAuth }: { onAuth: (user: Me) => void }) {
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
+                  name="email"
                   autoComplete="email"
                   required
                   dir="ltr"
@@ -174,6 +189,7 @@ export function AuthScreen({ onAuth }: { onAuth: (user: Me) => void }) {
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
+                  name="password"
                   autoComplete={isSignup ? "new-password" : "current-password"}
                   required
                   minLength={8}
