@@ -3,7 +3,7 @@ import type { Metadata } from "next";
 
 export const metadata: Metadata = {
   title: "تحميل Nova AI — نسخة أندرويد",
-  description: "حمّل تطبيق Nova AI للأندرويد مباشرة (APK) — نسخة 1.7.0",
+  description: "حمّل تطبيق Nova AI للأندرويد مباشرة (APK) — نسخة 1.7.1",
 };
 
 export default function DownloadPage() {
@@ -13,7 +13,7 @@ export default function DownloadPage() {
         type="application/ld+json"
         dangerouslySetInnerHTML={{
           __html:
-            '{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Nova AI","alternateName":"Nova AI — ذكاء اصطناعي بالدارجة","operatingSystem":"Android 7.0+","applicationCategory":"ProductivityApplication","inLanguage":["ar","fr","en"],"softwareVersion":"1.7.0","fileSize":"0.11MB","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"downloadUrl":"https://nova-ai-omega-steel.vercel.app/download/nova-ai-1.7.0.apk","installUrl":"https://nova-ai-omega-steel.vercel.app/download","url":"https://nova-ai-omega-steel.vercel.app","publisher":{"@type":"Organization","name":"Nova AI"},"description":"مساعد ذكاء اصطناعي بالدارجة و العربية: دردشة، كتابة، ترجمة، تلخيص و رسم صور."}',
+            '{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Nova AI","alternateName":"Nova AI — ذكاء اصطناعي بالدارجة","operatingSystem":"Android 7.0+","applicationCategory":"ProductivityApplication","inLanguage":["ar","fr","en"],"softwareVersion":"1.7.1","fileSize":"4.61 MB","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"downloadUrl":"https://nova-ai-omega-steel.vercel.app/download/nova-ai-1.7.1.apk","installUrl":"https://nova-ai-omega-steel.vercel.app/download","url":"https://nova-ai-omega-steel.vercel.app","publisher":{"@type":"Organization","name":"Nova AI"},"description":"مساعد ذكاء اصطناعي بالدارجة و العربية: دردشة، كتابة، ترجمة، تلخيص و رسم صور."}',
         }}
       />
       <div className="mx-auto max-w-md">
@@ -26,9 +26,9 @@ export default function DownloadPage() {
             className="mx-auto rounded-2xl"
           />
           <h1 className="mt-4 text-2xl font-extrabold">Nova AI</h1>
-          <p className="mt-1 text-sm opacity-70">النسخة 1.7.0 · تطبيق أندرويد أصلي · أندرويد 7+</p>
+          <p className="mt-1 text-sm opacity-70">النسخة 1.7.1 · تطبيق أندرويد أصلي · أندرويد 7+</p>
           <a
-            href="/download/nova-ai-1.7.0.apk"
+            href="/download/nova-ai-1.7.1.apk"
             download
             className="mt-6 block rounded-2xl bg-gradient-to-r from-violet-600 to-cyan-500 px-6 py-4 text-lg font-bold text-white"
           >
