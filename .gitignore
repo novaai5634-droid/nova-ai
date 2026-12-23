@@ -35,3 +35,5 @@ keystore.properties
 *.env
 .env.*
 !.env.example
+*.bak
+*.bak[0-9]*
