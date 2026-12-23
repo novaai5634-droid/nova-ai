@@ -1,0 +1,30 @@
+/* Nova AI — إضافات آمنة فقط: بلا أي تغيير فالـlayout */
+
+/* 1) بلا وميض أزرق فالأزرار (أندرويد/iOS) */
+* { -webkit-tap-highlight-color: transparent; }
+
+/* 2) استجابة لمس خفيفة */
+button, [role="button"] { transition: transform .12s ease; }
+button:active, [role="button"]:active { transform: scale(.98); }
+
+/* 3) شريط تمرير واضح وسميك على الكمبيوتر */
+@media (min-width: 1025px) {
+  html { scrollbar-width: thin; scrollbar-color: #475569 rgba(148,163,184,.14); }
+  ::-webkit-scrollbar { width: 12px; height: 12px; }
+  ::-webkit-scrollbar-track { background: rgba(148,163,184,.14); }
+  ::-webkit-scrollbar-thumb {
+    background: #475569; border-radius: 10px;
+    border: 3px solid transparent; background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: #64748b; background-clip: content-box; }
+}
+
+/* 4) احترام النوتش — بلا ما نبدلو أي ارتفاع */
+@media (display-mode: standalone) {
+  body { padding-top: env(safe-area-inset-top); }
+}
+
+/* 5) حركة أقل لمن يفضّل */
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}

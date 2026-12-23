@@ -1,0 +1,48 @@
+name: Verify Nova AI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Refuse committed secrets
+        run: |
+          if grep -rInE '(gsk_[A-Za-z0-9]{10,}|nvapi-[A-Za-z0-9_-]{10,}|sk-or-v1-[A-Za-z0-9]{10,}|sk-ant-[A-Za-z0-9_-]{10,}|postgres(ql)?://[^"'"'"' ]+:[^"'"'"' ]+@)' \
+             --include='*.ts' --include='*.tsx' --include='*.js' --include='*.json' --include='*.yml' --include='*.md' \
+             --exclude-dir=node_modules --exclude=package-lock.json . ; then
+            echo "::error::كاين مفتاح/رابط قاعدة بيانات مكتوب فالكود. حذفو وحطّو فـ Vercel Env."
+            exit 1
+          fi
+          echo "ما كاينش مفاتيح مكتوبة ✅"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Production build
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: 1
+          # البناء ما يحتاجش DATABASE_URL. إذا احتاجو، حطو فـ GitHub Secrets.

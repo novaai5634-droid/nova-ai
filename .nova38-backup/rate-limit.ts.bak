@@ -1,0 +1,58 @@
+/**
+ * حدّ بسيط للمحاولات (in-memory sliding window).
+ *
+ * ملاحظة مهمة وصادقة: هاد الحد كيعيش داخل نسخة السيرفر (Vercel serverless
+ * instance). يعني ما هوش حد موحّد على كل النسخ. كيوقف السبام العادي
+ * والـ brute-force السريع، لكن إذا بغيت حد صارم وموحّد خاصك Redis/Upstash
+ * أو جدول فـ Postgres. ما نبيعكش وهم: هادشي تحسين، ماشي درع كامل.
+ */
+type Bucket = { hits: number[]; };
+
+const globalStore = globalThis as unknown as { __novaRateLimit?: Map<string, Bucket> };
+const store: Map<string, Bucket> = globalStore.__novaRateLimit ?? new Map();
+globalStore.__novaRateLimit = store;
+
+export type RateLimitResult = {
+  ok: boolean;
+  remaining: number;
+  retryAfterSeconds: number;
+};
+
+export function rateLimit(key: string, limit: number, windowMs: number): RateLimitResult {
+  const now = Date.now();
+  const bucket = store.get(key) ?? { hits: [] };
+
+  // نظّف النافذة
+  bucket.hits = bucket.hits.filter((t) => now - t < windowMs);
+
+  if (bucket.hits.length >= limit) {
+    const oldest = bucket.hits[0] ?? now;
+    store.set(key, bucket);
+    return {
+      ok: false,
+      remaining: 0,
+      retryAfterSeconds: Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000)),
+    };
+  }
+
+  bucket.hits.push(now);
+  store.set(key, bucket);
+
+  // ما نتركوش الذاكرة تكبر بلا حدود
+  if (store.size > 5000) {
+    for (const [k, v] of store) {
+      if (v.hits.every((t) => now - t >= windowMs)) store.delete(k);
+    }
+  }
+
+  return { ok: true, remaining: limit - bucket.hits.length, retryAfterSeconds: 0 };
+}
+
+export function clientIp(req: Request): string {
+  const h = req.headers;
+  const fwd = h.get("x-forwarded-for");
+  if (fwd) return fwd.split(",")[0]!.trim();
+  return h.get("x-real-ip") ?? "unknown";
+}
+
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));

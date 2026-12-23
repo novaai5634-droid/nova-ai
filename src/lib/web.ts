@@ -1,0 +1,455 @@
+/**
+ * nova web.ts — طبقة الإنترنت العامة (بدون أي مفتاح إجباري)
+ * ------------------------------------------------------------------
+ * • webSearch(): بحث حقيقي على الويب من عدة محركات/مواقع بالتوازي
+ *      - Google News RSS  (أي موضوع، عربي/فرنسي/إنجليزي، نتائج جديدة)
+ *      - Wikipedia        (موسوعة، أي لغة)
+ *      - DuckDuckGo IA     (تعريفات وكيانات)
+ *      - Marginalia        (محتوى تقني/بحثي)
+ *      - Tavily            (اختياري: إذا حطيت TAVILY_API_KEY → بحث بمستوى جوجل)
+ * • readPage(): يقرا صفحة ويب كاملة ويحولها لنص
+ * • cache: 10 دقائق لكل استعلام
+ */
+
+export type WebHit = {
+  title: string;
+  url: string;
+  snippet: string;
+  provider: string;
+  date?: string;
+};
+
+/* ----------------------------- helpers ----------------------------- */
+
+export function env(name: string): string | undefined {
+  const g = globalThis as unknown as { process?: { env?: Record<string, string | undefined> } };
+  const v = g.process && g.process.env ? g.process.env[name] : undefined;
+  return v && v.length > 0 ? v : undefined;
+}
+
+const AR_DIACRITICS = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]/g;
+
+export function normalizeAr(s: string): string {
+  return s
+    .replace(AR_DIACRITICS, "")
+    .replace(/\u0623|\u0625|\u0622/g, "\u0627")
+    .replace(/\u0649/g, "\u064A")
+    .replace(/\u0629/g, "\u0647")
+    .replace(/\u0640/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function stripAl(s: string): string {
+  return s.replace(/(^|\s)ال(?=[\u0621-\u064A]{2,})/g, "$1");
+}
+
+export function isArabic(s: string): boolean {
+  return /[\u0600-\u06FF]/.test(s);
+}
+
+const STOP = new Set(
+  ("شنو واش شكون فين كيفاش علاش قداش كي قداه ولا ولاو راهي راهو تاع تاعك لي ليها هو هي على في من عن الى إلى" +
+    " what is are the a an of in on how why when where which who whom and or to for my me i you it this that" +
+    " tell give show please about مع من في واش كيفاش علاه").split(/\s+/)
+);
+
+/** استعلام نظيف صالح للمحركات */
+export function cleanQuery(q: string): string {
+  const n = normalizeAr(stripAl(q))
+    .replace(/[؟?!.،,;:"'()\[\]{}]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const words = n.split(" ").filter((w) => w.length > 1 && !STOP.has(w));
+  const out = (words.length ? words : n.split(" ")).slice(0, 12).join(" ");
+  return out.length > 1 ? out : q.trim();
+}
+
+/** اسم مكان/عنوان كما هو (بدون إزالة ال التعريف ولا التشكيل الزائد) */
+export function cleanQueryLight(q: string): string {
+  return q
+    .replace(/\u064B-\u065F/g, "")
+    .replace(/[؟?!.،,;:"'()\[\]{}]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** كلمات دلالية للسؤال (بلا أدوات استفهام، مع الحفاظ على "ال") */
+export function keywords(q: string): string[] {
+  const n = normalizeAr(q).replace(/[؟?!.،,;:"'()\[\]{}]/g, " ");
+  return n
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !STOP.has(w) && !STOP.has(normalizeAr(stripAl(w))))
+    .slice(0, 8);
+}
+
+const bare = (w: string): string => normalizeAr(stripAl(w)).toLowerCase();
+
+/** شحال من كلمة من السؤال موجودة في النص */
+export function relevance(text: string, kws: string[]): number {
+  if (!kws.length) return 0;
+  const t = " " + normalizeAr(text).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ") + " ";
+  let hit = 0;
+  for (const k of kws) {
+    const b = bare(k);
+    if (b.length > 2 && t.includes(" " + b)) hit += 1;
+  }
+  return hit;
+}
+
+/** عبارة البحث لويكيبيديا: بلا أدوات، مع "ال" */
+function wikiTerm(q: string): string {
+  const kws = keywords(q).filter((w) => !/^\d+$/.test(w));
+  const base = kws.length ? kws : normalizeAr(q).split(/\s+/).filter((w) => w.length > 2 && !/^\d+$/.test(w));
+  return base.slice(0, 6).join(" ");
+}
+
+/** كلمات لاتينية فقط — للمواقع التي لا تفهم العربية */
+export function latinTokens(q: string): string {
+  const lat = q
+    .replace(/[\u0600-\u06FF]+/g, " ")
+    .replace(/[^A-Za-z0-9+#.\-\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .filter((w) => w.length > 1 && !STOP.has(w.toLowerCase()));
+  return lat.slice(0, 10).join(" ");
+}
+
+/* ----------------------------- fetch utils ----------------------------- */
+
+const API_UA = "NovaAI/1.1 (knowledge-sources; +https://nova-ai-omega-steel.vercel.app)";
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36";
+
+/** وكالة المستخدم: وصفية للمحركات (ويكيميديا كتحظر UA ديال المتصفح)، ومتصفح للصفحات */
+async function get(url: string, ms = 4000, accept?: string, browser = false): Promise<string | null> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(url, {
+      signal: ctrl.signal,
+      redirect: "follow",
+      headers: {
+        "user-agent": browser ? BROWSER_UA : API_UA,
+        accept: accept || "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "accept-language": "ar,fr;q=0.8,en;q=0.7",
+      },
+      cache: "no-store",
+    });
+    if (!r.ok) return null;
+    return await r.text();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function getJson<T>(url: string, ms = 4000): Promise<T | null> {
+  const txt = await get(url, ms, "application/json");
+  if (!txt) return null;
+  try {
+    return JSON.parse(txt) as T;
+  } catch {
+    return null;
+  }
+}
+
+const ENTITIES: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", "#39": "'", "#34": '"', "#160": " ",
+};
+
+export function decodeEntities(s: string): string {
+  return s
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, h: string) => safeChar(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_m, d: string) => safeChar(parseInt(d, 10)))
+    .replace(/&([a-zA-Z#0-9]+);/g, (m, n: string) => ENTITIES[n] ?? m);
+}
+
+function safeChar(code: number): string {
+  try {
+    return String.fromCodePoint(code);
+  } catch {
+    return " ";
+  }
+}
+
+export function stripTags(html: string): string {
+  return decodeEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** HTML → نص مقروء (يحاول يقص المحتوى الرئيسي) */
+export function htmlToText(html: string, max = 1400): string {
+  let s = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
+    .replace(/<header[\s\S]*?<\/header>/gi, " ")
+    .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
+    .replace(/<aside[\s\S]*?<\/aside>/gi, " ");
+  const art = /<article[\s\S]*?<\/article>/i.exec(s);
+  if (art && art[0].length > 400) s = art[0];
+  const paras = s.match(/<p[^>]*>[\s\S]*?<\/p>/gi);
+  if (paras && paras.length >= 3) s = paras.join(" ");
+  const txt = stripTags(s);
+  return txt.length > max ? txt.slice(0, max) + "…" : txt;
+}
+
+/* ----------------------------- cache ----------------------------- */
+
+type Entry = { at: number; hits: WebHit[] };
+const CACHE = new Map<string, Entry>();
+const CACHE_MS = 10 * 60 * 1000;
+
+function cacheGet(k: string): WebHit[] | null {
+  const e = CACHE.get(k);
+  if (!e) return null;
+  if (Date.now() - e.at > CACHE_MS) {
+    CACHE.delete(k);
+    return null;
+  }
+  return e.hits;
+}
+
+function cacheSet(k: string, hits: WebHit[]): void {
+  if (CACHE.size > 300) CACHE.clear();
+  CACHE.set(k, { at: Date.now(), hits });
+}
+
+/* ----------------------------- providers ----------------------------- */
+
+function xmlItems(xml: string): string[] {
+  return xml.match(/<item>[\s\S]*?<\/item>/gi) || [];
+}
+
+function tag(block: string, name: string): string {
+  const m = new RegExp("<" + name + "[^>]*>([\\s\\S]*?)</" + name + ">", "i").exec(block);
+  if (!m) return "";
+  return decodeEntities(
+    m[1]
+      .replace(/^<!\[CDATA\[/, "")
+      .replace(/\]\]>$/, "")
+      .replace(/<!\[CDATA\[/g, "")
+      .replace(/\]\]>/g, "")
+  ).trim();
+}
+
+/** Google News RSS — يشتري أي موضوع جديد بأي لغة */
+async function googleNews(q: string, ms = 3500): Promise<WebHit[]> {
+  const ar = isArabic(q);
+  const hl = ar ? "ar" : "en";
+  const gl = ar ? "DZ" : "US";
+  const ceid = ar ? "DZ:ar" : "US:en";
+  const url =
+    "https://news.google.com/rss/search?q=" +
+    encodeURIComponent(q) +
+    "&hl=" + hl + "&gl=" + gl + "&ceid=" + ceid;
+  const xml = await get(url, ms, "application/rss+xml,application/xml,text/xml");
+  if (!xml) return [];
+  const out: WebHit[] = [];
+  for (const it of xmlItems(xml).slice(0, 8)) {
+    const title = stripTags(tag(it, "title"));
+    const link = tag(it, "link");
+    const pub = tag(it, "pubDate");
+    const srcM = /<source[^>]*url="([^"]+)"/i.exec(it);
+    const srcName = stripTags(tag(it, "source"));
+    const desc = stripTags(tag(it, "description"));
+    if (!title) continue;
+    out.push({
+      title,
+      url: link,
+      snippet: desc && desc !== title ? desc.slice(0, 220) : "",
+      provider: "أخبار" + (srcName ? " · " + srcName : ""),
+      date: pub ? pub.slice(0, 16) : undefined,
+    });
+    if (srcM && !out[out.length - 1].snippet) out[out.length - 1].snippet = "";
+  }
+  return out;
+}
+
+type WikiSearch = { query?: { search?: Array<{ title: string; snippet: string }> } };
+type WikiSumm = { extract?: string; description?: string };
+
+async function wikiSummary(lang: string, title: string, ms = 2600): Promise<string> {
+  const d = await getJson<WikiSumm>(
+    "https://" + lang + ".wikipedia.org/api/rest_v1/page/summary/" + encodeURIComponent(title.replace(/ /g, "_")),
+    ms
+  );
+  return d && d.extract ? d.extract : "";
+}
+
+/** Wikipedia — بحث + ملخص حقيقي للمقالة */
+async function wikipedia(q: string, ms = 3800): Promise<WebHit[]> {
+  const lang = isArabic(q) ? "ar" : "en";
+  const term = wikiTerm(q) || q;
+  const s = await getJson<WikiSearch>(
+    "https://" + lang + ".wikipedia.org/w/api.php?action=query&list=search&srlimit=3&format=json&origin=*&srsearch=" +
+      encodeURIComponent(term),
+    ms
+  );
+  const res = s && s.query && s.query.search ? s.query.search : [];
+  if (!res.length) return [];
+  const kws = keywords(q);
+  const need = Math.min(2, kws.length);
+  const keep = res.filter((r) => {
+    if (!kws.length) return true;
+    return relevance(r.title + " " + r.snippet, kws) >= need;
+  });
+  const cand = keep.length ? keep : res.filter((r) => relevance(r.title, kws) >= 1);
+  const phrase = bare(kws.join(" "));
+  const score = (r: { title: string }): number => {
+    const t = bare(r.title);
+    let sc = relevance(r.title, kws) * 10;
+    if (t === phrase) sc += 100;
+    if (t.indexOf(phrase) >= 0) sc += 40;
+    if (/^\(|توضيح|قائمة|قائمه/.test(r.title)) sc -= 15;
+    return sc;
+  };
+  const use = cand.slice().sort((a, b) => score(b) - score(a)).slice(0, 3);
+  if (!use.length) return [];
+  const sum = use.length ? await wikiSummary(lang, use[0].title, 2400).catch((): string => "") : "";
+  return use.map((r, i) => ({
+    title: r.title,
+    url: "https://" + lang + ".wikipedia.org/wiki/" + encodeURIComponent(r.title.replace(/ /g, "_")),
+    snippet: (i === 0 && sum ? sum : stripTags(r.snippet)).slice(0, 420),
+    provider: "ويكيبيديا",
+  }));
+}
+
+type DDG = {
+  Abstract?: string;
+  AbstractText?: string;
+  AbstractURL?: string;
+  Heading?: string;
+  RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
+};
+
+/** DuckDuckGo Instant Answer — تعريفات وكيانات */
+async function ddgIA(q: string, ms = 3000): Promise<WebHit[]> {
+  const d = await getJson<DDG>(
+    "https://api.duckduckgo.com/?format=json&no_html=1&skip_disambig=0&q=" + encodeURIComponent(q),
+    ms
+  );
+  if (!d) return [];
+  const out: WebHit[] = [];
+  if (d.AbstractText && d.AbstractURL) {
+    out.push({
+      title: d.Heading || q,
+      url: d.AbstractURL,
+      snippet: d.AbstractText.slice(0, 300),
+      provider: "DuckDuckGo",
+    });
+  }
+  for (const r of (d.RelatedTopics || []).slice(0, 3)) {
+    if (r.Text && r.FirstURL) out.push({ title: r.Text.slice(0, 80), url: r.FirstURL, snippet: r.Text.slice(0, 200), provider: "DuckDuckGo" });
+  }
+  return out;
+}
+
+/** Marginalia — محتوى تقني/بحثي غير تجاري */
+async function marginalia(q: string, ms = 3000): Promise<WebHit[]> {
+  if (isArabic(q)) return [];
+  const lat = latinTokens(q) || q;
+  const html = await get("https://search.marginalia.nu/search?query=" + encodeURIComponent(lat), ms);
+  if (!html) return [];
+  const out: WebHit[] = [];
+  const re = /<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>([\s\S]{3,120}?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  const seen = new Set<string>();
+  while ((m = re.exec(html)) && out.length < 3) {
+    const u = m[1];
+    if (/marginalia\.nu|wikipedia\.org|creativecommons/i.test(u) || seen.has(u)) continue;
+    seen.add(u);
+    out.push({ title: stripTags(m[2]).slice(0, 90), url: u, snippet: "", provider: "Marginalia" });
+  }
+  return out;
+}
+
+type Tavily = { results?: Array<{ title: string; url: string; content: string; published_date?: string }> };
+
+/** Tavily — اختياري، بحث بمستوى جوجل + محتوى مقروء */
+async function tavily(q: string, ms = 4500): Promise<WebHit[]> {
+  const key = env("TAVILY_API_KEY");
+  if (!key) return [];
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch("https://api.tavily.com/search", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ api_key: key, query: q, search_depth: "basic", max_results: 5, include_answer: false }),
+    });
+    if (!r.ok) return [];
+    const d = (await r.json()) as Tavily;
+    return (d.results || []).map((x) => ({
+      title: x.title,
+      url: x.url,
+      snippet: (x.content || "").slice(0, 320),
+      provider: "Tavily",
+      date: x.published_date ? x.published_date.slice(0, 10) : undefined,
+    }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/* ----------------------------- public API ----------------------------- */
+
+export function dedupe(hits: WebHit[]): WebHit[] {
+  const seen = new Set<string>();
+  const out: WebHit[] = [];
+  for (const h of hits) {
+    const key = h.url ? h.url.split("#")[0] : h.title;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(h);
+  }
+  return out;
+}
+
+/** بحث ويب متعدد المحركات، بالتوازي، مع تفضيل المصادر المتخصصة */
+export async function webSearch(rawQuery: string, budgetMs = 4500): Promise<WebHit[]> {
+  const q = cleanQuery(rawQuery);
+  if (q.length < 2) return [];
+  const ck = "w:" + q;
+  const cached = cacheGet(ck);
+  if (cached) return cached;
+
+  const tasks: Array<Promise<WebHit[]>> = [
+    tavily(rawQuery, budgetMs),
+    googleNews(rawQuery, budgetMs),
+    wikipedia(rawQuery, budgetMs),
+    ddgIA(rawQuery, Math.min(3000, budgetMs)),
+  ];
+  if (!isArabic(rawQuery)) tasks.push(marginalia(rawQuery, 2500));
+
+  const settled = await Promise.all(tasks);
+  const merged = dedupe(settled.flat()).filter((h) => h.url);
+  cacheSet(ck, merged);
+  return merged;
+}
+
+/** يقرا صفحة ويب ويرجع نصها */
+export async function readPage(url: string, ms = 3000, max = 1200): Promise<string> {
+  if (!/^https?:\/\//i.test(url)) return "";
+  const ck = "p:" + url;
+  const c = cacheGet(ck);
+  if (c && c.length) return c[0].snippet;
+  const html = await get(url, ms, undefined, true);
+  if (!html) return "";
+  const txt = htmlToText(html, max);
+  if (txt.length > 80) cacheSet(ck, [{ title: url, url, snippet: txt, provider: "page" }]);
+  return txt;
+}

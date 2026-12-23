@@ -1,0 +1,8 @@
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "com.novaai.app",
+    "sha256_cert_fingerprints": ["EF:39:6C:99:59:07:E0:5F:10:BB:33:42:D5:D0:10:F8:03:C0:0C:25:28:84:C4:4C:2E:30:FA:D7:B5:71:90:CA", "91:3D:F5:31:21:94:08:12:8F:7E:28:EC:9B:4C:93:6F:62:24:A8:AB:A3:5F:74:55:F1:5E:54:2B:76:CA:64:3F"]
+  }
+}]

@@ -1,0 +1,283 @@
+import { NextResponse } from "next/server";
+import { and, desc, eq } from "drizzle-orm";
+import { db } from "@/db";
+import { conversations, messages, type MessageMeta } from "@/db/schema";
+import { AIError, callAI, type ChatMsg } from "@/lib/ai";
+import { webSearch } from "@/lib/search";
+import { IMAGE_SYSTEM, SIZES, STYLES, buildSystem } from "@/lib/prompts";
+import { gatherSources } from "@/lib/sources";
+import { applyMathHint } from "@/lib/math-tool";
+import { DEFAULT_LOCALE, getDict, isLocale, type Locale } from "@/lib/i18n";
+import { getCurrentUser } from "@/lib/auth";
+import { SERVICE_MAP } from "@/lib/services";
+import { detectUserCorrection, getLearningsContext, saveLearnedFact } from "@/lib/learning";
+import { reviewDraft } from "@/lib/ai-reviewer";
+
+export const dynamic = "force-dynamic";
+export const maxDuration = 300;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type Body = {
+  conversationId?: string | null;
+  service?: string;
+  message?: string;
+  options?: Record<string, string>;
+  locale?: string;
+  attachments?: { name: string; size: number; type?: string; content?: string }[];
+};
+
+/**
+ * "Auto" mode: pick the best tool for the request.
+ * Cheap heuristics first — no extra model call, no extra latency.
+ */
+function routeAuto(text: string): string {
+  const t = text.toLowerCase();
+  if (/(ارسم|رسم|صمم|صورة|صور|رسمة|لوغو|شعار|image|draw|paint|logo|picture|photo|illustration)/i.test(t)) {
+    return "image";
+  }
+  if (/(ابحث|بحث|اخبار|أخبار|آخر الأخبار|news|search|latest|who is|ما الجديد)/i.test(t)) {
+    return "search";
+  }
+  if (/(كود|برمجة|دالة|خطأ|bug|code|function|javascript|python|typescript|react|sql|api|css|html)/i.test(t)) {
+    return "code";
+  }
+  if (/(ترجم|translate|traduction|traducir)/i.test(t)) {
+    return "translate";
+  }
+  return "chat";
+}
+
+function fallbackTranslateImagePrompt(ar: string): string {
+  const dict: [RegExp, string][] = [
+    [/شعار|لوغو|لوجو/gi, "vector logo design"],
+    [/قهوة|بن/gi, "coffee brand"],
+    [/علامة|ماركة/gi, "brand emblem"],
+    [/بسيط/gi, "minimalist clean"],
+    [/حديث|عصري/gi, "modern aesthetic"],
+    [/سيارة/gi, "sports car"],
+    [/طبيعة/gi, "beautiful nature landscape"],
+    [/غروب/gi, "golden hour sunset"],
+    [/فضاء/gi, "deep galaxy nebula space"],
+    [/بحر/gi, "crystal clear ocean beach"],
+    [/جبل/gi, "snowy mountain peak"],
+    [/روبوت/gi, "futuristic AI humanoid robot"],
+    [/قطة|بسة/gi, "cute cat"],
+    [/كلب/gi, "friendly dog"],
+  ];
+  let res = ar;
+  for (const [re, eng] of dict) {
+    res = res.replace(re, eng);
+  }
+  const ascii = res.match(/[a-zA-Z0-9\s,.-]+/g)?.join(" ").trim() || "";
+  return ascii || "high quality minimalist visual concept art, 8k";
+}
+
+async function generate(
+  userId: string,
+  service: string,
+  text: string,
+  options: Record<string, string>,
+  history: ChatMsg[],
+  locale: Locale,
+): Promise<{ content: string; meta: MessageMeta | null }> {
+  // ---------- Image generation ----------
+  if (service === "image") {
+    let enPrompt = text;
+    const isLogo = /(شعار|لوغو|لوجو|logo|icon|emblem|brandmark|علامة تجارية)/i.test(text);
+
+    if (/[^\x00-\x7F]/.test(text)) {
+      try {
+        enPrompt = await callAI(
+          [
+            { role: "system", content: IMAGE_SYSTEM },
+            { role: "user", content: text },
+          ],
+          { noRetry: true, temperature: 0.1 },
+        );
+      } catch {
+        enPrompt = "";
+      }
+      if (!enPrompt || /[^\x00-\x7F]/.test(enPrompt)) {
+        enPrompt = fallbackTranslateImagePrompt(text);
+      }
+    }
+
+    if (isLogo) {
+      enPrompt = `${enPrompt}, clean minimalist vector logo design, flat 2d graphic emblem, modern corporate branding, plain solid white background, high contrast, vector art, 8k, centered composition, no realistic photos, no people, no portraits, no human faces`;
+    }
+
+    const style = STYLES[options.style ?? ""] ?? "";
+    const size = SIZES[options.size ?? ""] ?? SIZES.square;
+    const finalPrompt = [enPrompt.replace(/\s+/g, " ").slice(0, 600), style].filter(Boolean).join(", ");
+    const seed = Math.floor(Math.random() * 1_000_000);
+    const url = `/api/nova-img/prompt/${encodeURIComponent(finalPrompt)}?width=${size.w}&height=${size.h}&seed=${seed}&nologo=true&nofeed=true&model=flux`;
+    return {
+      content: "",
+      meta: { image: { url, prompt: text } },
+    };
+  }
+
+  const learnedContext = await getLearningsContext(userId, text);
+  const system = buildSystem(service, options, locale, learnedContext);
+  if (!system) throw new AIError("Unknown service.", "failed");
+  const systemWithHint = applyMathHint(system, text);
+  const { block: __srcBlock } = await gatherSources(text);
+  const systemFinal = __srcBlock ? systemWithHint + String.fromCharCode(10, 10) + __srcBlock : systemWithHint;
+
+  // ---------- Web search ----------
+  if (service === "search") {
+    const results = await webSearch(text, 6);
+    const ctx = results.length
+      ? results.map((r, i) => `[${i + 1}] ${r.title}\n${r.url}\n${r.snippet}`).join("\n\n")
+      : "(no web results)";
+    const msgs: ChatMsg[] = [
+      { role: "system", content: systemFinal },
+      ...history.slice(0, -1).slice(-4),
+      { role: "user", content: `${text}\n\nWeb results:\n${ctx}` },
+    ];
+    const content = await callAI(msgs, { temperature: 0.2 });
+    return { content, meta: results.length ? { sources: results } : null };
+  }
+
+  const content = await callAI([{ role: "system", content: systemFinal }, ...history], {
+    temperature: service === "code" || service === "translate" ? 0.1 : 0.2,
+  });
+  return { content, meta: options.mode ? { mode: options.mode } : null };
+}
+
+export async function POST(req: Request) {
+  const user = await getCurrentUser();
+  if (!user) return NextResponse.json({ errorCode: "unauthorized" }, { status: 401 });
+
+  let body: Body;
+  try {
+    body = (await req.json()) as Body;
+  } catch {
+    return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
+  }
+
+  const requested = body.service ?? "chat";
+  if (requested !== "auto" && !SERVICE_MAP[requested]) {
+    return NextResponse.json({ errorCode: "unknown_service" }, { status: 400 });
+  }
+
+  const text = (body.message ?? "").trim();
+  if (!text) return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
+  if (text.length > 8000) return NextResponse.json({ errorCode: "too_long" }, { status: 400 });
+
+  const service = requested === "auto" ? routeAuto(text) : requested;
+
+  const options: Record<string, string> = {};
+  for (const [k, v] of Object.entries(body.options ?? {})) {
+    if (typeof v === "string" && v.length < 30) options[k] = v;
+  }
+
+  const locale: Locale = isLocale(body.locale) ? body.locale : DEFAULT_LOCALE;
+
+  // Auto-learning: detect user corrections and store insights continuously
+  const correctionFact = detectUserCorrection(text);
+  if (correctionFact) {
+    await saveLearnedFact(user.id, text, correctionFact, service);
+  }
+
+  // Conversation
+  let conversationId = body.conversationId ?? null;
+  if (conversationId) {
+    if (!UUID_RE.test(conversationId)) {
+      return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
+    }
+    const [c] = await db
+      .select({ id: conversations.id })
+      .from(conversations)
+      .where(and(eq(conversations.id, conversationId), eq(conversations.clientId, user.id)));
+    if (!c) return NextResponse.json({ errorCode: "not_found" }, { status: 404 });
+  } else {
+    const [c] = await db
+      .insert(conversations)
+      .values({ clientId: user.id, service, title: text.replace(/\s+/g, " ").slice(0, 60) })
+      .returning({ id: conversations.id });
+    conversationId = c.id;
+  }
+
+  const userMeta: MessageMeta | null = body.attachments?.length
+    ? {
+        attachments: body.attachments.map((a) => ({
+          name: a.name.slice(0, 120),
+          size: a.size,
+          type: a.type?.slice(0, 50),
+        })),
+      }
+    : null;
+
+  const [userRow] = await db
+    .insert(messages)
+    .values({ conversationId, role: "user", content: text, meta: userMeta })
+    .returning();
+
+  let promptText = text;
+  if (body.attachments && body.attachments.length > 0) {
+    const filesBlock = body.attachments
+      .map(
+        (a) =>
+          `[ملف مرفق: ${a.name} (${Math.round(a.size / 1024)} KB)]\n\`\`\`\n${(a.content || "").slice(0, 30_000)}\n\`\`\``,
+      )
+      .join("\n\n");
+    promptText = `${filesBlock}\n\n[طلب المستخدم]:\n${text}`;
+  }
+
+  const recent = await db
+    .select({ role: messages.role, content: messages.content })
+    .from(messages)
+    .where(eq(messages.conversationId, conversationId))
+    .orderBy(desc(messages.createdAt))
+    .limit(12);
+  const history: ChatMsg[] = recent
+    .reverse()
+    .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.content.slice(0, 6000) }));
+  // The stored user message keeps only the visible text; pass extracted attachment
+  // content to the model for this turn without duplicating it in saved history.
+  if (body.attachments?.length && history.length > 0 && history[history.length - 1].role === "user") {
+    history[history.length - 1].content = promptText.slice(0, 30_000);
+  }
+
+  try {
+    const generated = await generate(user.id, service, promptText, options, history, locale);
+    let content = generated.content;
+    let reviewed = false;
+
+    if (service !== "image" && process.env.AI_REVIEWER_API_KEY) {
+      const review = await reviewDraft({
+        question: text,
+        draft: content,
+        language: getDict(locale).promptName,
+        evidence: generated.meta?.sources,
+      });
+      if (review) {
+        content = review;
+        reviewed = true;
+      }
+    }
+
+    const finalMeta: MessageMeta | null = {
+      ...(generated.meta ?? {}),
+      ...(requested === "auto" ? { mode: service, auto: true } : {}),
+      ...(reviewed ? { reviewed: true } : {}),
+    };
+    const [assistantRow] = await db
+      .insert(messages)
+      .values({ conversationId, role: "assistant", content, meta: finalMeta })
+      .returning();
+    await db.update(conversations).set({ updatedAt: new Date() }).where(eq(conversations.id, conversationId));
+    return NextResponse.json({
+      conversationId,
+      userMessage: userRow,
+      assistant: { ...assistantRow, retryText: text },
+      routed: service,
+    });
+  } catch (e) {
+    const code = e instanceof AIError ? e.code : "failed";
+    const status = code === "rate_limit" ? 429 : code === "config" ? 500 : 502;
+    return NextResponse.json({ errorCode: code, conversationId, userMessage: userRow }, { status });
+  }
+}

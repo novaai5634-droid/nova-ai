@@ -1,0 +1,26 @@
+name: Nova AI — تقييم الدقة
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1" # كل اثنين 06:00 UTC
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run accuracy eval
+        env:
+          NOVA_BASE_URL: ${{ vars.NOVA_BASE_URL }}
+          NOVA_COOKIE: ${{ secrets.NOVA_COOKIE }}
+        run: node training/run-eval.mjs --out training/reports/eval.json
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: training/reports/eval.json

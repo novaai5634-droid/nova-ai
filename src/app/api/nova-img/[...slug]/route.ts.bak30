@@ -1,0 +1,238 @@
+import { createElement as h } from "react";
+import { ImageResponse } from "next/og";
+
+/**
+ * /api/nova-img/prompt/<prompt>?width=1024&height=1024&seed=...
+ *
+ * nova29:
+ *  - مفتاح Pollinations مجاني عبر POLLINATIONS_TOKEN (كيحيّد حد 1 صورة/45 ثانية و الـ watermark)
+ *  - على 402 / 429 / 503: كيقرا Retry-After و كيستنى و كيعاود (حتى 3 مرات، بحد أقصى ~95 ثانية)
+ *  - كيقصّ الشريط السفلي (8%) و كيحط شارة Nova AI
+ *  - كارت الاحتياط نصّو لاتيني برك (satori ما عندوش خط عربي → كان كيسبب 500)
+ */
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
+export const maxDuration = 300;
+
+const UPSTREAM = "https://image.pollinations.ai";
+const BRAND = "Nova AI";
+const CROP = 0.08;
+const MAX_WAIT_MS = 95000;
+const MAX_TRIES = 3;
+
+function num(v: string | null, fallback: number): number {
+  const n = parseInt(v || "", 10);
+  if (!n || n < 128 || n > 2048) return fallback;
+  return n;
+}
+
+function token(): string {
+  return String(process.env.POLLINATIONS_TOKEN || process.env.NOVA_IMG_TOKEN || "").trim();
+}
+
+function badge(width: number) {
+  const size = Math.max(22, Math.round(width * 0.044));
+  const pad = Math.round(width * 0.014);
+  return h(
+    "div",
+    {
+      style: {
+        position: "absolute",
+        right: Math.round(width * 0.03),
+        bottom: Math.round(width * 0.03),
+        display: "flex",
+        alignItems: "center",
+        gap: Math.round(width * 0.014),
+        background: "rgba(9,12,22,0.78)",
+        border: "2px solid rgba(167,139,250,0.6)",
+        borderRadius: 999,
+        padding: pad + "px " + Math.round(width * 0.032) + "px",
+        color: "#ffffff",
+        fontSize: size,
+        fontWeight: 800,
+        letterSpacing: 0.4,
+        boxShadow: "0 10px 34px rgba(0,0,0,0.5)",
+      },
+    },
+    h("div", {
+      style: {
+        width: Math.round(size * 0.52) + "px",
+        height: Math.round(size * 0.52) + "px",
+        background: "linear-gradient(135deg,#a78bfa,#22d3ee)",
+        transform: "rotate(45deg)",
+        borderRadius: 3,
+      },
+    }),
+    h("span", null, BRAND)
+  );
+}
+
+type Upstream = { ok: boolean; raw?: ArrayBuffer; ct?: string; status: number; wait: number };
+
+async function fetchOnce(url: string, headers: Record<string, string>): Promise<Upstream> {
+  const r = await fetch(url, { cache: "no-store", headers });
+  if (r.ok) {
+    const ct = r.headers.get("content-type") || "image/png";
+    if (ct.startsWith("image/")) {
+      return { ok: true, raw: await r.arrayBuffer(), ct, status: 200, wait: 0 };
+    }
+  }
+  let wait = parseInt(r.headers.get("retry-after") || "0", 10);
+  if (!wait || isNaN(wait)) {
+    try {
+      const j: any = await r.clone().json();
+      const ra = j && j.error && (j.error.retryAfter || j.error.retry_after);
+      const sec = typeof ra === "number" ? ra : parseInt(String(ra || ""), 10);
+      if (sec && !isNaN(sec)) wait = sec;
+    } catch {}
+  }
+  if (!wait || isNaN(wait)) wait = 20;
+  return { ok: false, status: r.status, wait: Math.min(Math.max(wait, 3), 60) };
+}
+
+export async function GET(req: Request, ctx: any) {
+  const params = ctx && ctx.params ? await ctx.params : { slug: [] };
+  const slug = (params && params.slug) || [];
+  const rest = slug.join("/");
+  const url = new URL(req.url);
+  const q = url.searchParams;
+
+  q.set("nologo", "true");
+  q.set("logo", "false");
+  q.set("nofeed", "true");
+
+  const width = num(q.get("width"), 1024);
+  const height = num(q.get("height"), 1024);
+
+  const tk = token();
+  const reqHeaders: Record<string, string> = {
+    accept: "image/*",
+    "user-agent": "NovaAI/1.0 (+https://nova-ai-omega-steel.vercel.app)",
+  };
+  if (tk) reqHeaders["authorization"] = "Bearer " + tk;
+
+  let qs = q.toString();
+  if (tk && !q.get("token")) qs += "&token=" + encodeURIComponent(tk);
+  const upstreamUrl = UPSTREAM + "/" + rest + "?" + qs;
+
+  const started = Date.now();
+  let dataUrl = "";
+  let raw: ArrayBuffer | null = null;
+  let lastStatus = 0;
+
+  for (let i = 0; i < MAX_TRIES; i++) {
+    const left = MAX_WAIT_MS - (Date.now() - started);
+    if (left <= 2000) break;
+    try {
+      const out = await fetchOnce(upstreamUrl, reqHeaders);
+      if (out.ok && out.raw) {
+        raw = out.raw;
+        dataUrl = "data:" + (out.ct || "image/png") + ";base64," + Buffer.from(raw).toString("base64");
+        break;
+      }
+      lastStatus = out.status;
+      const wait = Math.min(out.wait * 1000, MAX_WAIT_MS - (Date.now() - started) - 1000);
+      if (wait <= 0) break;
+      await new Promise((r2) => setTimeout(r2, wait));
+    } catch {
+      break;
+    }
+  }
+
+  const baseHeaders: Record<string, string> = {
+    "Cache-Control": "public, max-age=31536000, immutable",
+    "Content-Disposition": 'inline; filename="nova-ai.png"',
+    "X-Nova-Brand": BRAND,
+  };
+
+  // ── الصورة جات: نقصّو الشريط و نحطو الشارة ──
+  if (dataUrl) {
+    const innerHeight = Math.round(height * (1 + CROP));
+    try {
+      const card = h(
+        "div",
+        {
+          style: {
+            width: width + "px",
+            height: height + "px",
+            display: "flex",
+            position: "relative",
+            overflow: "hidden",
+            background: "#0b0f19",
+          },
+        },
+        h("img", {
+          src: dataUrl,
+          width: width,
+          height: innerHeight,
+          style: {
+            objectFit: "cover",
+            objectPosition: "top",
+            width: width + "px",
+            height: innerHeight + "px",
+          },
+        }),
+        badge(width)
+      );
+      const res = new ImageResponse(card, { width, height });
+      Object.entries(baseHeaders).forEach(([k, v]) => res.headers.set(k, v));
+      return res;
+    } catch {
+      if (raw) {
+        return new Response(raw, { headers: { ...baseHeaders, "Content-Type": "image/png" } });
+      }
+    }
+  }
+
+  // ── ما جاتش: كارت Nova (نص لاتيني برك — satori ما كيديرش العربية) ──
+  const busy = lastStatus === 402 || lastStatus === 429 || lastStatus === 503;
+  const line1 = busy ? "Image service is busy" : "Image could not be created";
+  const line2 = busy ? "Please try again in a moment" : "Please try again";
+  const busyHeaders: Record<string, string> = {
+    "Cache-Control": "no-store, max-age=0",
+    "Content-Disposition": 'inline; filename="nova-ai.png"',
+    "X-Nova-Brand": BRAND,
+    "X-Nova-Image-Status": busy ? "busy" : "error",
+    "Retry-After": "30",
+  };
+
+  try {
+    const card = h(
+      "div",
+      {
+        style: {
+          width: width + "px",
+          height: height + "px",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: Math.round(width * 0.02),
+          background: "radial-gradient(circle at 50% 30%, #1b1035 0%, #0b0f19 65%)",
+        },
+      },
+      h("div", {
+        style: {
+          width: Math.round(width * 0.07) + "px",
+          height: Math.round(width * 0.07) + "px",
+          background: "linear-gradient(135deg,#a78bfa,#22d3ee)",
+          transform: "rotate(45deg)",
+          borderRadius: 10,
+        },
+      }),
+      h("span", { style: { color: "#ffffff", fontSize: Math.round(width * 0.07), fontWeight: 800 } }, BRAND),
+      h("span", { style: { color: "rgba(226,232,240,0.85)", fontSize: Math.round(width * 0.032) } }, line1),
+      h("span", { style: { color: "rgba(148,163,184,0.8)", fontSize: Math.round(width * 0.024) } }, line2)
+    );
+    const res = new ImageResponse(card, { width, height });
+    Object.entries(busyHeaders).forEach(([k, v]) => res.headers.set(k, v));
+    return res;
+  } catch {
+    // آخر حل: pixel شفاف (باش الواجهة ما تتحطمش)
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    return new Response(Buffer.from(png, "base64"), {
+      headers: { ...busyHeaders, "Content-Type": "image/png" },
+    });
+  }
+}

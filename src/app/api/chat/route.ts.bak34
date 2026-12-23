@@ -1,0 +1,771 @@
+import { NextResponse } from "next/server";
+import { and, desc, eq } from "drizzle-orm";
+import { db } from "@/db";
+import { conversations, messages, type MessageMeta } from "@/db/schema";
+import { AIError, callAI, type ChatMsg } from "@/lib/ai";
+import { webSearch } from "@/lib/search";
+import { IMAGE_SYSTEM, SIZES, STYLES, buildSystem } from "@/lib/prompts";
+import { gatherSources } from "@/lib/sources";
+import { applyMathHint } from "@/lib/math-tool";
+import { DEFAULT_LOCALE, getDict, isLocale, type Locale } from "@/lib/i18n";
+import { getCurrentUser } from "@/lib/auth";
+import { SERVICE_MAP } from "@/lib/services";
+import { detectUserCorrection, getLearningsContext, saveLearnedFact } from "@/lib/learning";
+import { reviewDraft } from "@/lib/ai-reviewer";
+
+export const dynamic = "force-dynamic";
+export const maxDuration = 300;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type Body = {
+  conversationId?: string | null;
+  service?: string;
+  message?: string;
+  options?: Record<string, string>;
+  locale?: string;
+  attachments?: { name: string; size: number; type?: string; content?: string }[];
+};
+
+/**
+ * "Auto" mode: pick the best tool for the request.
+ * Cheap heuristics first — no extra model call, no extra latency.
+ */
+function routeAuto(text: string): string {
+  const t = text.toLowerCase();
+  if (/(ارسم|رسم|صمم|صورة|صور|رسمة|لوغو|شعار|image|draw|paint|logo|picture|photo|illustration)/i.test(t)) {
+    return "image";
+  }
+  if (/(ابحث|بحث|اخبار|أخبار|آخر الأخبار|news|search|latest|who is|ما الجديد)/i.test(t)) {
+    return "search";
+  }
+  if (/(كود|برمجة|دالة|خطأ|bug|code|function|javascript|python|typescript|react|sql|api|css|html)/i.test(t)) {
+    return "code";
+  }
+  if (/(ترجم|translate|traduction|traducir)/i.test(t)) {
+    return "translate";
+  }
+  return "chat";
+}
+
+function fallbackTranslateImagePrompt(ar: string): string {
+  const dict: [RegExp, string][] = [
+    [/شعار|لوغو|لوجو/gi, "vector logo design"],
+    [/قهوة|بن/gi, "coffee brand"],
+    [/علامة|ماركة/gi, "brand emblem"],
+    [/بسيط/gi, "minimalist clean"],
+    [/حديث|عصري/gi, "modern aesthetic"],
+    [/سيارة/gi, "sports car"],
+    [/طبيعة/gi, "beautiful nature landscape"],
+    [/غروب/gi, "golden hour sunset"],
+    [/فضاء/gi, "deep galaxy nebula space"],
+    [/بحر/gi, "crystal clear ocean beach"],
+    [/جبل/gi, "snowy mountain peak"],
+    [/روبوت/gi, "futuristic AI humanoid robot"],
+    [/قطة|بسة/gi, "cute cat"],
+    [/كلب/gi, "friendly dog"],
+  ];
+  let res = ar;
+  for (const [re, eng] of dict) {
+    res = res.replace(re, eng);
+  }
+  const ascii = res.match(/[a-zA-Z0-9\s,.-]+/g)?.join(" ").trim() || "";
+  return ascii || "high quality detailed illustration, sharp focus, vivid colors, cinematic light, 8k";
+}
+
+async function generate(
+  userId: string,
+  service: string,
+  text: string,
+  options: Record<string, string>,
+  history: ChatMsg[],
+  locale: Locale,
+): Promise<{ content: string; meta: MessageMeta | null }> {
+  // ---------- Image generation ----------
+  if (service === "image") {
+    let enPrompt = text;
+    const isLogo = /(شعار|لوغو|لوجو|logo|icon|emblem|brandmark|علامة تجارية)/i.test(text);
+
+    if (/[^\x00-\x7F]/.test(text)) {
+      try {
+        enPrompt = await callAI(
+          [
+            { role: "system", content: IMAGE_SYSTEM },
+            { role: "user", content: text },
+          ],
+          { noRetry: true, temperature: 0.1 },
+        );
+      } catch {
+        enPrompt = "";
+      }
+      try { enPrompt = await nova32Polish(text, enPrompt); } catch {} // nova28
+      if (!enPrompt || /[^\x00-\x7F]/.test(enPrompt)) {
+      enPrompt = await nova32Polish(text, (await nova27StrongPrompt(text)) || fallbackTranslateImagePrompt(text)); // nova28
+      }
+    }
+
+    if (isLogo) {
+      enPrompt = `${enPrompt}, clean minimalist vector logo design, flat 2d graphic emblem, modern corporate branding, plain solid white background, high contrast, vector art, 8k, centered composition, no realistic photos, no people, no portraits, no human faces`;
+    }
+
+    const style = STYLES[options.style ?? ""] ?? "";
+    const size = SIZES[options.size ?? ""] ?? SIZES.square;
+    const finalPrompt = [enPrompt.replace(/\s+/g, " ").slice(0, 600), style].filter(Boolean).join(", ");
+    const seed = Math.floor(Math.random() * 1_000_000);
+    const url = `/api/nova-img/prompt/${encodeURIComponent(finalPrompt)}?width=${size.w}&height=${size.h}&seed=${seed}&nologo=true&nofeed=true&model=flux`;
+    return {
+      content: "",
+      meta: { image: { url, prompt: text } },
+    };
+  }
+
+  const learnedContext = await getLearningsContext(userId, text);
+  const system = buildSystem(service, options, locale, learnedContext);
+  if (!system) throw new AIError("Unknown service.", "failed");
+  const systemWithHint = applyMathHint(system, text);
+  const { block: __srcBlock } = await gatherSources(text);
+  const systemFinal = __srcBlock ? systemWithHint + String.fromCharCode(10, 10) + __srcBlock : systemWithHint;
+
+  // ---------- Web search ----------
+  if (service === "search") {
+    const results = await webSearch(text, 6);
+    const ctx = results.length
+      ? results.map((r, i) => `[${i + 1}] ${r.title}\n${r.url}\n${r.snippet}`).join("\n\n")
+      : "(no web results)";
+    const msgs: ChatMsg[] = [
+      { role: "system", content: systemFinal },
+      ...history.slice(0, -1).slice(-4),
+      { role: "user", content: `${text}\n\nWeb results:\n${ctx}` },
+    ];
+    const content = await callAI(msgs, { temperature: 0.2 });
+    return { content, meta: results.length ? { sources: results } : null };
+  }
+
+  const content = await callAI([{ role: "system", content: systemFinal }, ...history], {
+    temperature: service === "code" || service === "translate" ? 0.1 : 0.2,
+  });
+  return { content, meta: options.mode ? { mode: options.mode } : null };
+}
+
+export async function POST(req: Request) {
+  const user = await getCurrentUser();
+  if (!user) return NextResponse.json({ errorCode: "unauthorized" }, { status: 401 });
+
+  let body: Body;
+  try {
+    body = (await req.json()) as Body;
+  } catch {
+    return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
+  }
+
+  const requested = body.service ?? "chat";
+  if (requested !== "auto" && !SERVICE_MAP[requested]) {
+    return NextResponse.json({ errorCode: "unknown_service" }, { status: 400 });
+  }
+
+  const text = (body.message ?? "").trim();
+  if (!text) return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
+  if (text.length > 8000) return NextResponse.json({ errorCode: "too_long" }, { status: 400 });
+
+  const service = requested === "auto" ? routeAuto(text) : requested;
+
+  const options: Record<string, string> = {};
+  for (const [k, v] of Object.entries(body.options ?? {})) {
+    if (typeof v === "string" && v.length < 30) options[k] = v;
+  }
+
+  const locale: Locale = isLocale(body.locale) ? body.locale : DEFAULT_LOCALE;
+
+  // Auto-learning: detect user corrections and store insights continuously
+  const correctionFact = detectUserCorrection(text);
+  if (correctionFact) {
+    await saveLearnedFact(user.id, text, correctionFact, service);
+  }
+
+  // Conversation
+  let conversationId = body.conversationId ?? null;
+  if (conversationId) {
+    if (!UUID_RE.test(conversationId)) {
+      return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
+    }
+    const [c] = await db
+      .select({ id: conversations.id })
+      .from(conversations)
+      .where(and(eq(conversations.id, conversationId), eq(conversations.clientId, user.id)));
+    if (!c) return NextResponse.json({ errorCode: "not_found" }, { status: 404 });
+  } else {
+    const [c] = await db
+      .insert(conversations)
+      .values({ clientId: user.id, service, title: text.replace(/\s+/g, " ").slice(0, 60) })
+      .returning({ id: conversations.id });
+    conversationId = c.id;
+  }
+
+  const userMeta: MessageMeta | null = body.attachments?.length
+    ? {
+        attachments: body.attachments.map((a) => ({
+          name: a.name.slice(0, 120),
+          size: a.size,
+          type: a.type?.slice(0, 50),
+        })),
+      }
+    : null;
+
+  const [userRow] = await db
+    .insert(messages)
+    .values({ conversationId, role: "user", content: text, meta: userMeta })
+    .returning();
+
+  let promptText = text;
+  if (body.attachments && body.attachments.length > 0) {
+    const filesBlock = body.attachments
+      .map(
+        (a) =>
+          `[ملف مرفق: ${a.name} (${Math.round(a.size / 1024)} KB)]\n\`\`\`\n${(a.content || "").slice(0, 30_000)}\n\`\`\``,
+      )
+      .join("\n\n");
+    promptText = `${filesBlock}\n\n[طلب المستخدم]:\n${text}`;
+  }
+
+  const recent = await db
+    .select({ role: messages.role, content: messages.content })
+    .from(messages)
+    .where(eq(messages.conversationId, conversationId))
+    .orderBy(desc(messages.createdAt))
+    .limit(12);
+  const history: ChatMsg[] = recent
+    .reverse()
+    .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.content.slice(0, 6000) }));
+  // The stored user message keeps only the visible text; pass extracted attachment
+  // content to the model for this turn without duplicating it in saved history.
+  if (body.attachments?.length && history.length > 0 && history[history.length - 1].role === "user") {
+    history[history.length - 1].content = promptText.slice(0, 30_000);
+  }
+
+  try {
+    const generated = await generate(user.id, service, promptText, options, history, locale);
+    let content = generated.content;
+    let reviewed = false;
+
+    if (service !== "image" && process.env.AI_REVIEWER_API_KEY) {
+      const review = await reviewDraft({
+        question: text,
+        draft: content,
+        language: getDict(locale).promptName,
+        evidence: generated.meta?.sources,
+      });
+      if (review) {
+        content = review;
+        reviewed = true;
+      }
+    }
+
+    const finalMeta: MessageMeta | null = {
+      ...(generated.meta ?? {}),
+      ...(requested === "auto" ? { mode: service, auto: true } : {}),
+      ...(reviewed ? { reviewed: true } : {}),
+    };
+    const [assistantRow] = await db
+      .insert(messages)
+      .values({ conversationId, role: "assistant", content, meta: finalMeta })
+      .returning();
+    await db.update(conversations).set({ updatedAt: new Date() }).where(eq(conversations.id, conversationId));
+    return NextResponse.json({
+      conversationId,
+      userMessage: userRow,
+      assistant: { ...assistantRow, retryText: text },
+      routed: service,
+    });
+  } catch (e) {
+    const code = e instanceof AIError ? e.code : "failed";
+    const status = code === "rate_limit" ? 429 : code === "config" ? 500 : 502;
+    return NextResponse.json({ errorCode: code, conversationId, userMessage: userRow }, { status });
+  }
+}
+
+/* ═══════════════ nova27: مترجمات متعددة + قواميس كبيرة (الإنترنت كامل) ═══════════════
+   الترجمة: Google (3 واجهات) · MyMemory · Microsoft Edge — الأسرع لي كيرد بالصحيح كيتاخذ
+   القواميس: Wikidata · Wikipedia · OpenStreetMap/Nominatim · Datamuse · Free Dictionary
+   كل شي بلا مفتاح، وكل مصدر إذا طاح ما يكسرش الواحد الآخر. */
+
+function n27Clean(t: any): string {
+  const s = typeof t === "string" ? t : "";
+  return s.replace(/\s+/g, " ").replace(/^["'«»\s]+|["'«»\s]+$/g, "").trim();
+}
+
+function n27Ok(t: any): boolean {
+  const s = typeof t === "string" ? t : "";
+  if (!/[a-zA-Z]/.test(s)) return false;
+  if (s.replace(/[^a-zA-Z]/g, "").length < 2) return false;
+  if (/<html|\/div|captcha|forbidden|quota|session is invalid|error code|status code/i.test(s)) return false;
+  return true;
+}
+
+function n27Delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function n27Opt(ms: number): any {
+  return {
+    headers: {
+      "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36",
+      "accept-language": "en,ar;q=0.8",
+    },
+    signal: AbortSignal.timeout(ms),
+  };
+}
+
+/* أول مصدر يرجّع نص صحيح كيربح (والباقي كيتلغى بالسكات) */
+function n27First(tasks: Promise<string>[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    let open = tasks.length;
+    let done = false;
+    if (!open) { resolve(null); return; }
+    tasks.forEach((p) => {
+      p.then((v) => {
+        if (!done && n27Ok(v)) { done = true; resolve(n27Clean(v)); }
+      })
+        .catch(() => {})
+        .then(() => { if (--open === 0 && !done) resolve(null); });
+    });
+  });
+}
+
+function n27IsFrench(t: string): boolean {
+  if (/[àâçéèêëîïôûùüÿœæ]/i.test(t)) return true;
+  const hits = (t.toLowerCase().match(/\b(le|la|les|des|une|un|avec|dans|sur|pour|au|du|et|de)\b/g) || []).length;
+  return hits >= 2;
+}
+
+/* ─────────── 1) محرّكات الترجمة ─────────── */
+async function nova27Translate(text: string, src: string): Promise<string> {
+  const q = encodeURIComponent(text.slice(0, 800));
+  const aa = src || "ar";
+  const tasks: Promise<string>[] = [];
+
+  // Google clients5
+  tasks.push((async () => {
+    const r = await fetch("https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=en&q=" + q, n27Opt(6000));
+    const j: any = await r.json();
+    return Array.isArray(j) && Array.isArray(j[0]) ? String(j[0][0] || "") : "";
+  })());
+
+  // Google clients1
+  tasks.push((async () => {
+    const r = await fetch("https://clients1.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=en&q=" + q, n27Opt(6000));
+    const j: any = await r.json();
+    return Array.isArray(j) && Array.isArray(j[0]) ? String(j[0][0] || "") : "";
+  })());
+
+  // Google translate_a/single (gtx)
+  tasks.push((async () => {
+    const r = await fetch("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + q, n27Opt(6000));
+    const j: any = await r.json();
+    const arr: any = j && j[0];
+    return Array.isArray(arr) ? arr.map((x: any) => (Array.isArray(x) ? x[0] : "")).join(" ") : "";
+  })());
+
+  // Microsoft (Edge) — بلا مفتاح
+  tasks.push((async () => {
+    await n27Delay(250);
+    const tok = await fetch("https://edge.microsoft.com/translate/auth", n27Opt(5000)).then((r) => r.text());
+    if (!tok || tok.length < 40) return "";
+    const r = await fetch("https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=en", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + tok.trim() },
+      body: JSON.stringify([{ Text: text.slice(0, 800) }]),
+      signal: AbortSignal.timeout(5000),
+    });
+    const j: any = await r.json();
+    return (j && j[0] && j[0].translations && j[0].translations[0] && j[0].translations[0].text) || "";
+  })());
+
+  // MyMemory (ذاكرة ترجمة + قواميس)
+  tasks.push((async () => {
+    await n27Delay(900);
+    const r = await fetch("https://api.mymemory.translated.net/get?q=" + q + "&langpair=" + aa + "|en", n27Opt(7000));
+    const j: any = await r.json();
+    const d: any = j && j.responseData;
+    return n27Clean(d && d.translatedText);
+  })());
+
+  return (await n27First(tasks)) || "";
+}
+
+/* ─────────── 2) القواميس الكبيرة ─────────── */
+async function n27Wikidata(text: string, lang: string): Promise<{ name: string; desc: string }> {
+  const q = encodeURIComponent(text.slice(0, 200));
+  const r = await fetch(
+    "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&limit=3&uselang=en&language=" +
+      lang + "&search=" + q,
+    n27Opt(5000)
+  );
+  const j: any = await r.json();
+  const list: any[] = (j && j.search) || [];
+  for (const it of list) {
+    const lbl = it && it.display && it.display.label && it.display.label.value;
+    const dsc = it && it.display && it.display.description && it.display.description.value;
+    if (lbl && /[a-zA-Z]/.test(lbl)) return { name: n27Clean(lbl), desc: n27Clean(dsc || "") };
+    if (it && it.label && /[a-zA-Z]/.test(it.label)) return { name: n27Clean(it.label), desc: n27Clean(it.description || "") };
+  }
+  return { name: "", desc: "" };
+}
+
+async function n27WikipediaName(text: string): Promise<string> {
+  const q = encodeURIComponent(text.slice(0, 200));
+  const s = await fetch(
+    "https://ar.wikipedia.org/w/api.php?action=query&format=json&list=search&srlimit=1&srsearch=" + q,
+    n27Opt(5000)
+  );
+  const sj: any = await s.json();
+  const title = sj && sj.query && sj.query.search && sj.query.search[0] && sj.query.search[0].title;
+  if (!title) return "";
+  const l = await fetch(
+    "https://ar.wikipedia.org/w/api.php?action=query&format=json&prop=langlinks&lllang=en&redirects=1&titles=" +
+      encodeURIComponent(title),
+    n27Opt(5000)
+  );
+  const lj: any = await l.json();
+  const pages: any = (lj && lj.query && lj.query.pages) || {};
+  const p: any = (Object.values(pages) as any[])[0] || {};
+  const ll = p && p.langlinks && p.langlinks[0];
+  return n27Clean(ll && (ll["*"] || ll.title || ""));
+}
+
+/* OpenStreetMap: الاسم الرسمي + المدينة/البلاد (كيخدم حتى بالعربية) */
+async function n27Osm(text: string): Promise<{ name: string; place: string }> {
+  const q = encodeURIComponent(text.slice(0, 200));
+  const r = await fetch(
+    "https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=en&q=" + q,
+    n27Opt(5000)
+  );
+  const j: any = await r.json();
+  const hit: any = Array.isArray(j) && j[0];
+  if (!hit) return { name: "", place: "" };
+  const name = n27Clean(hit.name || "");
+  const parts = String(hit.display_name || "").split(",").map((x: string) => x.trim()).filter(Boolean);
+  const tail = parts.slice(-3).filter((x: string) => /[a-zA-Z]/.test(x)).join(", ");
+  return { name, place: n27Clean(tail) };
+}
+
+/* قاموس إنجليزي: كلمة → مرادفات/تعريفات (غير مستعمل إلا كاحتياط) */
+async function n27WordBank(word: string): Promise<string[]> {
+  const w = encodeURIComponent(word.slice(0, 40));
+  const out: string[] = [];
+  try {
+    const r = await fetch("https://api.datamuse.com/words?max=5&ml=" + w, n27Opt(4000));
+    const j: any[] = (await r.json()) as any[];
+    for (const x of j || []) if (x && x.word && /^[a-z -]+$/i.test(x.word)) out.push(x.word);
+  } catch {}
+  try {
+    const r = await fetch("https://api.dictionaryapi.dev/api/v2/entries/en/" + w, n27Opt(4000));
+    const j: any[] = (await r.json()) as any[];
+    const syn: string[] = [];
+    for (const e of j || []) {
+      for (const m of (e && e.meanings) || []) {
+        for (const s of (m && m.synonyms) || []) syn.push(s);
+      }
+    }
+    out.push(...syn.slice(0, 5));
+  } catch {}
+  return out;
+}
+
+/* ─────────── 3) الـ prompt النهائي ─────────── */
+async function nova27StrongPrompt(text: string): Promise<string> {
+  const raw = n27Clean(text || "");
+  if (!raw) return "";
+
+  // تنقية كلام الطلب (بالدارجة/العربية) باش ما يتترجمش حرفياً: "نحب صورة فيها..." → "بحر وشمس..."
+  let core = raw
+    .replace(/^(?:اريد|أريد|بغيت|حاب|حابة|نحب|نريد|نشتي|ارسم|ارسملي|اعطني|عطيني|دير|ديرلي|سوي|عمل|اعمل)\s+/i, "")
+    .replace(/(?:صورة|صوره|رسمة|رسمه|تصميم|لوحة)\s*(?:فيها|فيه|في|ل|عن|ديال|تع|باينة)?\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (core.length < 3) core = raw;
+  if (/^[\s,.-]*$/.test(core)) core = raw;
+
+  const isArabic = /[^\x00-\x7F]/.test(core);
+  const src = isArabic ? "ar" : n27IsFrench(core) ? "fr" : "";
+  const needTr = src !== "";
+  const wantLogo = /(شعار|لوجو|logo|icon|emblem|brandmark)/i.test(raw);
+
+  const [tr, wd, wp, osm] = await Promise.all([
+    needTr ? nova27Translate(core, src).catch(() => "") : Promise.resolve(core),
+    n27Wikidata(core, isArabic ? "ar" : "en").catch(() => ({ name: "", desc: "" })),
+    n27WikipediaName(core).catch(() => ""),
+    n27Osm(core).catch(() => ({ name: "", place: "" })),
+  ]);
+
+  let out = n27Clean(tr || "");
+  out = out.replace(
+    /^(please\s+)?(draw|generate|create|make|show|give me)\s+(me\s+)?(an?\s+)?(image|picture|photo|illustration|drawing)?\s*(of|for|about)?\s*/i,
+    ""
+  );
+  out = n27Clean(out);
+
+  const entity = n27Clean(wd.name || wp || osm.name || "");
+  if (entity) {
+    const low = out.toLowerCase();
+    const keys = entity.toLowerCase().split(/\s+/).filter((w) => w.length > 3);
+    const has = keys.length ? keys.some((w) => low.includes(w)) : low.includes(entity.toLowerCase());
+    if (!has) out = out ? out + ", " + entity : entity;
+  }
+
+  const place = n27Clean((osm.place || "").length ? osm.place : (wd.desc || "").replace(/^.*?\b(?:in|near)\s+/i, ""));
+  const p0 = n27Clean(place.split(",")[0] || "");
+  if (p0 && /[a-zA-Z]/.test(p0) && !out.toLowerCase().includes(p0.toLowerCase()) && out.length < 260) {
+    out = out + ", " + place;
+  }
+
+  if (!out && entity) out = entity + (place ? ", " + place : "");
+  if (!out) {
+    // احتياط أخير: قاموس إنجليزي على كلمات الطلب
+    const words = raw.split(/\s+/).filter((w) => w.length > 2).slice(0, 3);
+    for (const w of words) {
+      const bank = await n27WordBank(w).catch(() => [] as string[]);
+      if (bank.length) { out = n27Clean(bank.slice(0, 3).join(", ") + ", " + raw); break; }
+    }
+  }
+
+  if (wantLogo) out = out + ", logo mark, minimal flat emblem, centered, vector style, high contrast";
+  if (!out) out = raw;
+  return out.slice(0, 400);
+}
+
+
+/* ═════════ nova28: تصحيح الاسم الرسمي + تقصير الـ prompt باش الصورة تخرج واضحة ═════════
+   كيخدم على كل المسارات (AI ولا ترجمة) قبل ما يتبنى رابط الصورة. */
+
+function n28Clean(t: any): string {
+  const s = typeof t === "string" ? t : "";
+  return s.replace(/\s+/g, " ").replace(/^["'«»\s]+|["'«»\s]+$/g, "").trim();
+}
+
+function n28Norm(w: string): string {
+  return (w || "").toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]/g, "");
+}
+
+function n28Opt(ms: number): any {
+  return {
+    headers: {
+      "user-agent": "NovaAI/1.0 (https://nova-ai-omega-steel.vercel.app; novaai5634@gmail.com)",
+      "accept-language": "en,ar;q=0.8",
+    },
+    signal: AbortSignal.timeout(ms),
+  };
+}
+
+/* الاسم الرسمي بالإنجليزية من ويكيداطا / ويكيبيديا / OpenStreetMap */
+function n28Head(text: string): string {
+  let s = n28Clean(text);
+  s = s.replace(/^(?:اريد|أريد|بغيت|حاب|حابة|نحب|نريد|نشتي|ارسم|ارسملي|اعطني|عطيني|دير|ديرلي|سوي|عمل|اعمل)\s+/i, "");
+  s = s.replace(/(?:صورة|صوره|رسمة|رسمه|تصميم|لوحة)\s*(?:فيها|فيه|في|ل|عن|ديال|تع)?\s*/i, "");
+  const m = s.search(/\s(?:في|على|تحت|فوق|عند|قرب|وسط|وقت|مع|ليلا|ليلاً|نهارا|نهاراً|صباحا|صباحاً|مساء|بعد|قبل|داخل|خارج)\s/);
+  if (m > 3) s = s.slice(0, m);
+  s = n28Clean(s);
+  return s.length >= 3 ? s : n28Clean(text);
+}
+
+async function n28Canonical(text: string): Promise<string> {
+  const t = n28Head(text);
+  if (!t) return "";
+  const q = encodeURIComponent(t.slice(0, 200));
+  const out: string[] = [];
+
+  try {
+    const r = await fetch(
+      "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&limit=2&uselang=en&language=ar&search=" + q,
+      n28Opt(4500)
+    );
+    const j: any = await r.json();
+    const first: any = ((j && j.search) || [])[0];
+    const lbl = first && first.display && first.display.label && first.display.label.value;
+    if (lbl && /[a-zA-Z]/.test(lbl)) out.push(n28Clean(lbl));
+  } catch {}
+
+  try {
+    const s = await fetch(
+      "https://ar.wikipedia.org/w/api.php?action=query&format=json&list=search&srlimit=1&srsearch=" + q,
+      n28Opt(4500)
+    );
+    const sj: any = await s.json();
+    const title = sj && sj.query && sj.query.search && sj.query.search[0] && sj.query.search[0].title;
+    if (title) {
+      const l = await fetch(
+        "https://ar.wikipedia.org/w/api.php?action=query&format=json&prop=langlinks&lllang=en&redirects=1&titles=" +
+          encodeURIComponent(title),
+        n28Opt(4500)
+      );
+      const lj: any = await l.json();
+      const pages: any = (lj && lj.query && lj.query.pages) || {};
+      const p: any = (Object.values(pages) as any[])[0] || {};
+      const ll = p && p.langlinks && p.langlinks[0];
+      const name = n28Clean(ll && (ll["*"] || ll.title || ""));
+      if (name) out.push(name);
+    }
+  } catch {}
+
+  if (!out.length) {
+    try {
+      const r = await fetch(
+        "https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=en&q=" + q,
+        n28Opt(4500)
+      );
+      const j: any = await r.json();
+      const hit: any = Array.isArray(j) && j[0];
+      const name = n28Clean(hit && hit.name);
+      if (name && /[a-zA-Z]/.test(name)) out.push(name);
+    } catch {}
+  }
+
+  const wd = out[0] || "";
+  const osm = out[1] || "";
+  const wp = out[2] || "";
+  if (wd && wd.split(/\s+/).length >= 2) return wd;
+  if (osm && osm.split(/\s+/).length >= 2) return osm;
+  return wd || osm || wp || "";
+}
+
+/* بدّل اسم غالط (Prince Abdelkader Mosque) بالاسم الرسمي (Emir Abdelkader Mosque)
+   فقط إذا كان الاسم لي فـ الـ prompt قريب بزاف من الرسمي (فارق كلمة وحدة على الأكثر) */
+function n28NameFix(prompt: string, canonical: string): string {
+  const cw = n28Clean(canonical).split(/\s+/).filter(Boolean);
+  if (cw.length < 2) return prompt;
+  const pw = prompt.split(/\s+/);
+  const cset = cw.map(n28Norm);
+  const need = cw.length - 1;
+
+  for (let i = 0; i + cw.length <= pw.length; i++) {
+    let hit = 0;
+    for (let j = 0; j < cw.length; j++) {
+      if (n28Norm(pw[i + j]) === cset[j]) hit++;
+    }
+    if (hit >= need && hit >= 1) {
+      const next = pw.slice(0, i).concat(cw, pw.slice(i + cw.length));
+      const joined = next.join(" ");
+      if (joined !== prompt) return joined;
+    }
+  }
+  return prompt;
+}
+
+/* قصّر الـ prompt الطويل: الموديل كيضيّع التركيز ملي يكثر الكلام */
+function n28Trim(prompt: string, maxWords: number): string {
+  const words = prompt.split(/\s+/);
+  if (words.length <= maxWords) return prompt;
+  const segs = prompt.split(",");
+  let out = "";
+  for (const s of segs) {
+    const cand = out ? out + "," + s : s;
+    if (cand.split(/\s+/).length > maxWords && out) break;
+    out = cand;
+  }
+  out = n28Clean(out);
+  if (out.split(/\s+/).length > maxWords) out = out.split(/\s+/).slice(0, maxWords).join(" ");
+  return out.replace(/[,،]\s*$/, "");
+}
+
+async function nova28Polish(text: string, prompt: string): Promise<string> {
+  let out = n28Clean(prompt);
+  if (!out) return prompt;
+
+  try {
+    const canonical = await n28Canonical(text);
+    if (canonical) out = n28NameFix(out, canonical);
+  } catch {}
+
+  const wantLogo = /(شعار|لوجو|logo|icon|emblem|brandmark)/i.test(text);
+  if (!wantLogo) {
+    out = n28Trim(out, 26);
+    if (!/photorealistic|sharp focus|high detail|hyperreal|8k/i.test(out)) {
+      out = out + ", photorealistic, sharp focus, high detail";
+    }
+  }
+
+  return out.slice(0, 500);
+}
+
+/* ═════════ nova31: كيحيّد الأسماء الغريبة لي كيزيدها الـ AI (mkhallat) ═════════
+   مثال حقيقي من الموقع: "Emir Abdelkader Mosque in Constantine at sunset, Ghazi Abdul Rahman Al Gosaibi"
+   → الجزء التاني اسم شخص ما طلبوش، كيتحيّد. */
+
+function n31Words(s: string): string[] {
+  return String(s || "").split(/\s+/).filter(Boolean);
+}
+
+function n31IsProperOnly(seg: string): boolean {
+  const w = n31Words(seg);
+  if (w.length < 2) return false;
+  for (const x of w) {
+    if (!/^[A-Z][A-Za-z'’.-]*$/.test(x)) return false;
+  }
+  return true;
+}
+
+function n31DropStray(prompt: string, canonical: string): string {
+  const segs = prompt.split(",").map((s) => s.trim()).filter(Boolean);
+  if (segs.length < 2) return prompt;
+
+  const cw = n31Words(canonical).map((w) => w.toLowerCase()).filter((w) => w.length > 3);
+
+  const kept = segs.filter((seg, idx) => {
+    if (idx === 0) return true; // الموضوع نفسه ما كيتحيّدش
+    const low = seg.toLowerCase();
+    if (cw.some((w) => low.includes(w))) return true; // هو الاسم الرسمي
+    if (/^(logo|image|photo|vector|illustration)/i.test(seg)) return true;
+    return !n31IsProperOnly(seg); // إذا كان غير أسماء أعلام → نحيّدوه
+  });
+
+  const out = kept.join(", ");
+  return out.length >= 3 ? out : prompt;
+}
+
+async function nova31Polish(text: string, prompt: string): Promise<string> {
+  let out = prompt;
+  try {
+    out = await nova28Polish(text, prompt);
+  } catch {
+    out = prompt;
+  }
+  try {
+    const canonical = await n28Canonical(text);
+    out = n31DropStray(out, canonical);
+  } catch {}
+  return out;
+}
+
+/* ═════════ nova32: كيحيّد الكلمات المكرّرة فالـ prompt ═════════
+   مثال حقيقي من الموقع: "Algerian Desert desert at sunset" → "Algerian Desert at sunset" */
+
+function n32Norm(w: string): string {
+  return String(w || "").toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]/g, "");
+}
+
+function n32Dedupe(prompt: string): string {
+  const words = String(prompt || "").split(/\s+/).filter(Boolean);
+  const out: string[] = [];
+  for (const w of words) {
+    const prev = out.length ? out[out.length - 1] : "";
+    const a = n32Norm(w);
+    const b = n32Norm(prev);
+    if (a && b && a === b) continue; // نفس الكلمة مرتين → نحيّدو وحدة
+    out.push(w);
+  }
+  let s = out.join(" ").replace(/\s+,/g, ",").replace(/,\s*,/g, ",").replace(/\s+/g, " ").trim();
+  s = s.replace(/[,;]\s*$/, "");
+  return s.length >= 3 ? s : prompt;
+}
+
+async function nova32Polish(text: string, prompt: string): Promise<string> {
+  let out = prompt;
+  try {
+    out = await nova31Polish(text, prompt);
+  } catch {
+    out = prompt;
+  }
+  try {
+    out = n32Dedupe(out);
+  } catch {}
+  return out;
+}

@@ -1,0 +1,319 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { useApp } from "./AppProvider";
+import { serviceText } from "@/lib/i18n";
+import { AUTO, SERVICES, SERVICE_MAP } from "@/lib/services";
+import type { Attachment } from "@/lib/types";
+
+type Props = {
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: (attachments?: Attachment[]) => void;
+  loading: boolean;
+  serviceId: string;
+  onServiceChange: (id: string) => void;
+};
+
+function Chevron({ className = "w-3.5 h-3.5" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+      <path d="m6 9 6 6 6-6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function SparklesIcon({ className = "w-4 h-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z" />
+    </svg>
+  );
+}
+
+function SendIcon({ className = "w-4 h-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M5 12h14" />
+      <path d="m12 5 7 7-7 7" />
+    </svg>
+  );
+}
+
+function PaperclipIcon({ className = "w-4 h-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+    </svg>
+  );
+}
+
+async function extractFile(file: File): Promise<Attachment> {
+  const isImage = file.type.startsWith("image/");
+  const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+  let content = "";
+  if (isImage) {
+    content = `[Image attached: ${file.name}. The image pixels are not available to the AI in this version. Do not claim to have inspected it; ask the user to describe it or paste any visible text.]`;
+  } else if (isPdf) {
+    content = `[PDF attached: ${file.name}. Reliable PDF text extraction is not available in this version. Do not infer or invent the document contents; ask the user to paste the relevant text.]`;
+  } else {
+    try {
+      content = await file.text();
+    } catch {
+      content = `[ملف: ${file.name}]`;
+    }
+  }
+
+  return {
+    name: file.name,
+    size: file.size,
+    type: file.type,
+    content: content.slice(0, 30_000),
+  };
+}
+
+export function Composer({ value, onChange, onSubmit, loading, serviceId, onServiceChange }: Props) {
+  const { t, locale } = useApp();
+  const taRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [open, setOpen] = useState(false);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [readingFile, setReadingFile] = useState(false);
+
+  useEffect(() => {
+    const ta = taRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+  }, [value]);
+
+  const active = serviceId === AUTO ? null : SERVICE_MAP[serviceId];
+  const activeLabel = serviceId === AUTO ? t("modeAuto") : serviceText(locale, serviceId).name;
+  const activeIcon = active?.icon ?? "✦";
+  const placeholder = serviceId === AUTO ? t("placeholderAsk") : serviceText(locale, serviceId).placeholder;
+
+  const core = SERVICES.filter((s) => s.core);
+  const extra = SERVICES.filter((s) => !s.core);
+
+  const pick = (id: string) => {
+    onServiceChange(id);
+    setOpen(false);
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    setReadingFile(true);
+    try {
+      const added: Attachment[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const att = await extractFile(files[i]);
+        added.push(att);
+      }
+      setAttachments((prev) => [...prev, ...added].slice(0, 5));
+    } finally {
+      setReadingFile(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const removeAttachment = (idx: number) => {
+    setAttachments((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const submitForm = () => {
+    if (loading || (!value.trim() && attachments.length === 0)) return;
+    onSubmit(attachments);
+    setAttachments([]);
+  };
+
+  return (
+    <div className="relative rounded-2xl md:rounded-3xl border border-slate-200/90 dark:border-white/[0.09] bg-white/90 dark:bg-[#0f121e]/85 p-2.5 md:p-3 shadow-xl shadow-slate-900/5 dark:shadow-2xl dark:shadow-black/60 backdrop-blur-xl transition-all duration-200 focus-within:border-violet-500/70 focus-within:ring-2 focus-within:ring-violet-500/20">
+      {/* Hidden file input */}
+      <input
+        type="file"
+        ref={fileInputRef}
+        onChange={handleFileChange}
+        multiple
+        accept=".txt,.md,.pdf,.json,.csv,.js,.ts,.py,.html,.css,.sql,.c,.cpp,.rs,.jpg,.png,.webp"
+        className="hidden"
+      />
+
+      {/* Attached Files Chips Bar */}
+      {attachments.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1.5 pt-0.5">
+          {attachments.map((att, idx) => (
+            <div
+              key={att.name + idx}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/25 bg-violet-500/10 px-2.5 py-1 text-xs font-medium text-violet-700 dark:text-violet-300 animate-in fade-in"
+            >
+              <span>📄</span>
+              <span className="truncate max-w-[160px]">{att.name}</span>
+              <span className="text-[10px] opacity-60">({Math.round(att.size / 1024)} KB)</span>
+              <button
+                type="button"
+                onClick={() => removeAttachment(idx)}
+                className="ms-1 text-slate-400 hover:text-rose-500 transition cursor-pointer"
+                title="إزالة الملف"
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+          {readingFile && <span className="text-xs text-slate-400 animate-pulse">جارٍ قراءة الملف…</span>}
+        </div>
+      )}
+
+      {/* Top Input Textarea */}
+      <textarea
+        ref={taRef}
+        value={value}
+        rows={1}
+        dir="auto"
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            submitForm();
+          }
+        }}
+        placeholder={placeholder}
+        className="w-full max-h-48 min-h-[50px] resize-none bg-transparent px-2.5 py-1 text-[15px] md:text-[16px] leading-relaxed text-slate-900 dark:text-slate-100 outline-none placeholder:text-slate-400 dark:placeholder:text-slate-500 font-normal"
+      />
+
+      {/* Bottom Action Bar */}
+      <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-100 dark:border-white/[0.06] pt-2 px-1">
+        {/* Left side: Mode Selector Pill & Attachment Button */}
+        <div className="flex items-center gap-1.5">
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpen((v) => !v)}
+              className="flex items-center gap-1.5 rounded-xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50/80 dark:bg-white/[0.04] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.08] transition shadow-xs cursor-pointer"
+              aria-haspopup="listbox"
+              aria-expanded={open}
+            >
+              <span className="text-violet-500 dark:text-violet-400 text-sm leading-none flex items-center">
+                {serviceId === AUTO ? <SparklesIcon className="w-3.5 h-3.5" /> : activeIcon}
+              </span>
+              <span>{activeLabel}</span>
+              <Chevron className="w-3 h-3 text-slate-400 dark:text-slate-500" />
+            </button>
+
+            {/* Mode Dropdown Menu */}
+            {open && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} aria-hidden="true" />
+                <div className="absolute bottom-full start-0 z-50 mb-2 w-72 overflow-hidden rounded-2xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-[#121522]/95 p-2 shadow-2xl backdrop-blur-2xl animate-in fade-in zoom-in-95 duration-150">
+                  <div className="px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                    {t("mode")}
+                  </div>
+
+                  {/* Auto Route Mode */}
+                  <button
+                    type="button"
+                    onClick={() => pick(AUTO)}
+                    className={`flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-start transition cursor-pointer ${
+                      serviceId === AUTO
+                        ? "bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-200 font-medium"
+                        : "hover:bg-slate-100 dark:hover:bg-white/[0.06] text-slate-700 dark:text-slate-200"
+                    }`}
+                  >
+                    <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-gradient-to-br from-violet-500 to-cyan-500 text-white text-xs shadow-xs">
+                      ✦
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-bold leading-tight">{t("modeAuto")}</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">
+                        {t("modeAutoDesc")}
+                      </div>
+                    </div>
+                    {serviceId === AUTO && <span className="text-violet-500 font-bold text-xs">✓</span>}
+                  </button>
+
+                  <div className="my-1.5 h-px bg-slate-100 dark:bg-white/[0.06]" />
+
+                  {/* Core Modes */}
+                  <div className="space-y-0.5">
+                    {core.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => pick(s.id)}
+                        className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-start text-xs transition cursor-pointer ${
+                          serviceId === s.id
+                            ? "bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-200 font-semibold"
+                            : "hover:bg-slate-100 dark:hover:bg-white/[0.06] text-slate-700 dark:text-slate-200"
+                        }`}
+                      >
+                        <span className="text-sm leading-none">{s.icon}</span>
+                        <span className="flex-1 font-medium">{serviceText(locale, s.id).name}</span>
+                        {serviceId === s.id && <span className="text-violet-500 font-bold">✓</span>}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="px-2.5 pb-1 pt-2 text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 border-t border-slate-100 dark:border-white/[0.06] mt-1.5">
+                    {t("more")}
+                  </div>
+
+                  <div className="space-y-0.5 max-h-36 overflow-y-auto">
+                    {extra.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => pick(s.id)}
+                        className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-start text-xs transition cursor-pointer ${
+                          serviceId === s.id
+                            ? "bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-200 font-semibold"
+                            : "hover:bg-slate-100 dark:hover:bg-white/[0.06] text-slate-700 dark:text-slate-200"
+                        }`}
+                      >
+                        <span className="text-sm leading-none">{s.icon}</span>
+                        <span className="flex-1 font-medium">{serviceText(locale, s.id).name}</span>
+                        {serviceId === s.id && <span className="text-violet-500 font-bold">✓</span>}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Paperclip File Upload Button */}
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            title="إرفاق ملف أو كود أو مستند (PDF / TXT / Code)"
+            className="flex items-center gap-1 rounded-xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50/80 dark:bg-white/[0.04] p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.08] hover:text-violet-500 transition cursor-pointer shadow-xs"
+          >
+            <PaperclipIcon className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Right side: hint & submit */}
+        <div className="flex items-center gap-2.5">
+          <span className="hidden sm:inline-block text-[11px] font-medium text-slate-400 dark:text-slate-500 select-none">
+            {t("enterSend")}
+          </span>
+
+          <button
+            type="button"
+            onClick={submitForm}
+            disabled={loading || (!value.trim() && attachments.length === 0)}
+            className="group relative flex h-9 w-9 md:h-10 md:w-10 shrink-0 items-center justify-center rounded-xl md:rounded-2xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-500 text-white shadow-md shadow-indigo-500/25 transition-all duration-200 hover:shadow-indigo-500/40 hover:scale-105 active:scale-95 disabled:opacity-30 disabled:pointer-events-none disabled:shadow-none cursor-pointer"
+            aria-label={t("send")}
+          >
+            {loading ? (
+              <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+            ) : (
+              <span className="rtl:rotate-180 transition-transform">
+                <SendIcon className="w-4 h-4" />
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

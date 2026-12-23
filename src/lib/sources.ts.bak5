@@ -1,0 +1,814 @@
+/**
+ * nova sources.ts — طبقة المعرفة الموثوقة (نسخة 2: إنترنت حقيقي، ماشي قائمة ثابتة)
+ * --------------------------------------------------------------------------------------
+ * كيفاش تخدم؟
+ *   1) كتجيب من الويب بالتوازي: Google News + Wikipedia + DuckDuckGo + (Tavily إذا عندك مفتاح)
+ *      → هادي بوحدها كتغطي أي مجال: أخبار، أسعار، رياضة، سياسة، سينما، وظائف…
+ *   2) وكتزيد فوقها مصادر متخصصة حسب مجال السؤال — وكل مجال فيه أكثر من مصدر:
+ *        طقس → Open-Meteo | أماكن → OpenStreetMap+ويكيبيديا
+ *        طب → PubMed+ويكيبيديا | علوم → arXiv+Crossref
+ *        برمجة → Stack Overflow+GitHub+npm | عملات → CoinGecko+gold+Yahoo Finance
+ *        صرف → exchangerate | دول → World Bank | كتب → Open Library
+ *        قرآن → alquran.cloud | صلاة → Aladhan | إنجليزي → dictionaryapi
+ *        تقنية → Hacker News
+ *   3) إذا المصادر جات بلا مقتطف، كتقرا الصفحة نفسها (readPage) وتاخذ النص.
+ *   4) كترجع بلوك جاهز للتعليمات: الجواب لازم يكون من المصادر ويكتب [1] [2].
+ *
+ * كل شي بدون مفاتيح. أي مصدر يطيح أو يتأخر → السؤال كيكمل عادي.
+ */
+
+import {
+  cleanQuery,
+  cleanQueryLight,
+  dedupe,
+  env,
+  isArabic,
+  latinTokens,
+  normalizeAr,
+  readPage,
+  stripAl,
+  webSearch,
+  type WebHit,
+} from "./web";
+
+export type SourceHit = { title: string; snippet: string; url?: string; meta?: string };
+export type SourceGroup = { label: string; field: string; items: SourceHit[] };
+export type GatheredSources = { block: string; citations: SourceGroup[] };
+
+type Q = {
+  raw: string;
+  norm: string;
+  clean: string;
+  light: string;
+  latin: string;
+  ar: boolean;
+};
+
+type Provider = {
+  id: string;
+  label: string;
+  field: string;
+  keys: string[];
+  needsLatin?: boolean;
+  run: (q: Q) => Promise<SourceHit[]>;
+};
+
+const T = 5000;
+
+/* ------------------------------ utils ------------------------------ */
+
+function buildQuery(raw: string): Q {
+  const norm = normalizeAr(raw);
+  return {
+    raw,
+    norm,
+    clean: cleanQuery(raw),
+    light: cleanQueryLight(raw),
+    latin: latinTokens(raw),
+    ar: isArabic(raw),
+  };
+}
+
+const WORD_SEP = /[^\p{L}\p{N}]+/u;
+
+function matches(norm: string, keys: string[]): boolean {
+  const bare = " " + norm.replace(WORD_SEP, " ").replace(/\s+/g, " ") + " ";
+  const words = new Set(bare.trim().split(" "));
+  for (const k of keys) {
+    const nk = normalizeAr(k.toLowerCase());
+    if (nk.length <= 3) {
+      if (words.has(nk)) return true;
+    } else if (bare.includes(" " + nk) || bare.includes(nk + " ")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function jget<T>(url: string, ms = T): Promise<T | null> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(url, {
+      signal: ctrl.signal,
+      headers: { "user-agent": "nova-ai/1.0 (sources)", accept: "application/json" },
+      cache: "no-store",
+    });
+    if (!r.ok) return null;
+    return (await r.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+const cut = (s: string, n: number): string => {
+  const t = (s || "").replace(/\s+/g, " ").trim();
+  return t.length > n ? t.slice(0, n) + "…" : t;
+};
+
+/** كتحيد كلمات معينة من سؤال (كلمة بكلمة، بلا مشاكل \b مع العربية) */
+function dropTokens(s: string, drops: string[]): string {
+  const set = new Set(drops.map((d) => normalizeAr(d.toLowerCase())));
+  return s
+    .replace(/[؟?؟!.,،]/g, " ")
+    .split(/\s+/)
+    .filter((t) => {
+      if (!t) return false;
+      const n = normalizeAr(t.toLowerCase());
+      return n.length > 1 && !set.has(n);
+    })
+    .join(" ")
+    .trim();
+}
+
+/* --------------------------- Open-Meteo --------------------------- */
+
+type Geo = { results?: Array<{ name: string; latitude: number; longitude: number; country?: string; admin1?: string }> };
+type Forecast = { current?: Record<string, number | string>; current_units?: Record<string, string> };
+
+async function openMeteo(q: Q): Promise<SourceHit[]> {
+  const place = dropTokens(cleanQueryLight(q.raw), [
+    "الطقس", "طقس", "جو", "الجو", "weather", "forecast", "temperature", "درجة", "حرارة",
+    "اليوم", "غدا", "غداً", "الآن", "الان", "هذا", "الأسبوع", "الاسبوع", "today", "now", "tomorrow",
+    "في", "فـ", "ف", "ب", "على", "عن", "من", "كيف", "حال",
+  ]);
+  if (place.length < 2) return [];
+  const g = await jget<Geo>(
+    "https://geocoding-api.open-meteo.com/v1/search?count=1&language=ar&format=json&name=" + encodeURIComponent(place)
+  );
+  const hit = g && g.results && g.results[0];
+  if (!hit) return [];
+  const f = await jget<Forecast>(
+    "https://api.open-meteo.com/v1/forecast?current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m" +
+      "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=2&timezone=auto" +
+      "&latitude=" + hit.latitude + "&longitude=" + hit.longitude
+  );
+  const cur = (f && f.current) || {};
+  const d = (f as unknown as { daily?: Record<string, number[]> }) || {};
+  const daily = d.daily || {};
+  const code = Number(cur.weather_code ?? -1);
+  const desc =
+    code === 0 ? "صافي" : code <= 3 ? "قليل السحب" : code <= 48 ? "غائم" : code <= 67 ? "مطر" : code <= 77 ? "ثلج" : code <= 82 ? "زخات مطر" : code <= 86 ? "زخات ثلج" : "عاصفة";
+  const parts: string[] = [];
+  if (cur.temperature_2m !== undefined) parts.push("الحرارة " + cur.temperature_2m + "°C");
+  if (cur.apparent_temperature !== undefined) parts.push("محسوسة " + cur.apparent_temperature + "°C");
+  if (code >= 0) parts.push(desc);
+  if (cur.wind_speed_10m !== undefined) parts.push("ريح " + cur.wind_speed_10m + " km/h");
+  if (cur.relative_humidity_2m !== undefined) parts.push("رطوبة " + cur.relative_humidity_2m + "%");
+  if (daily.temperature_2m_max && daily.temperature_2m_min) {
+    parts.push("النهار " + daily.temperature_2m_max[0] + "° / " + daily.temperature_2m_min[0] + "°");
+  }
+  if (daily.precipitation_probability_max && daily.precipitation_probability_max[0] !== undefined) {
+    parts.push("احتمال المطر " + daily.precipitation_probability_max[0] + "%");
+  }
+  return [
+    {
+      title: "الطقس في " + hit.name + (hit.country ? " (" + hit.country + ")" : ""),
+      snippet: parts.join(" · ") || "بيانات طقس متوفرة",
+      url: "https://open-meteo.com/en/docs",
+      meta: hit.latitude.toFixed(2) + ", " + hit.longitude.toFixed(2),
+    },
+  ];
+}
+
+/* --------------------------- OpenStreetMap --------------------------- */
+
+type Nominatim = Array<{ display_name?: string; lat?: string; lon?: string; type?: string; class?: string }>;
+
+async function osm(q: Q): Promise<SourceHit[]> {
+  const place = dropTokens(cleanQueryLight(q.raw), [
+    "فين", "وين", "كاين", "كاينة", "مكان", "عنوان", "خريطة", "خريطه", "موقع", "قريب", "أقرب", "اقرب",
+    "where", "location", "address", "map", "near", "coordinates", "is", "the", "في", "فـ", "ف", "من", "على",
+    "هل", "توجد", "يوجد", "كاينه",
+  ]);
+  if (place.length < 3) return [];
+  const r = await jget<Nominatim>(
+    "https://nominatim.openstreetmap.org/search?format=json&limit=3&accept-language=ar&q=" + encodeURIComponent(place),
+    4500
+  );
+  if (!r) return [];
+  return r.slice(0, 3).map((x) => ({
+    title: (x.display_name || place).split(",").slice(0, 2).join(","),
+    snippet: (x.type || x.class || "") + " · " + (x.lat || "") + ", " + (x.lon || ""),
+    url: "https://www.openstreetmap.org/?mlat=" + (x.lat || "") + "&mlon=" + (x.lon || "") + "#map=16/" + (x.lat || "") + "/" + (x.lon || ""),
+    meta: "OSM",
+  }));
+}
+
+/* ----------------------------- PubMed ----------------------------- */
+
+type PM = { esearchresult?: { idlist?: string[] } };
+type PMSum = { result?: { uids?: string[]; [k: string]: unknown } };
+
+async function pubmed(q: Q): Promise<SourceHit[]> {
+  if (!q.latin) return [];
+  const term = encodeURIComponent(q.latin + " review");
+  const s = await jget<PM>("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmax=3&retmode=json&term=" + term);
+  const ids = (s && s.esearchresult && s.esearchresult.idlist) || [];
+  if (!ids.length) return [];
+  const sum = await jget<PMSum>("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&retmode=json&id=" + ids.join(","));
+  const res = (sum && sum.result) || {};
+  const out: SourceHit[] = [];
+  for (const id of ids) {
+    const rec = res[id] as { title?: string; source?: string; pubdate?: string } | undefined;
+    if (!rec || !rec.title) continue;
+    out.push({
+      title: cut(rec.title, 130),
+      snippet: (rec.source || "PubMed") + (rec.pubdate ? " · " + rec.pubdate : ""),
+      url: "https://pubmed.ncbi.nlm.nih.gov/" + id + "/",
+      meta: "PubMed",
+    });
+  }
+  return out;
+}
+
+/* ------------------------- arXiv + Crossref ------------------------- */
+
+async function arxiv(q: Q): Promise<SourceHit[]> {
+  if (!q.latin) return [];
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), T);
+  try {
+    const r = await fetch(
+      "http://export.arxiv.org/api/query?search_query=all:" + encodeURIComponent(q.latin) + "&max_results=3&sortBy=relevance",
+      { signal: ctrl.signal, headers: { "user-agent": "nova-ai/1.0" }, cache: "no-store" }
+    );
+    if (!r.ok) return [];
+    const xml = await r.text();
+    const entries = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
+    return entries.slice(0, 3).map((e) => {
+      const title = (/<title>([\s\S]*?)<\/title>/.exec(e) || [])[1] || "";
+      const id = (/<id>([\s\S]*?)<\/id>/.exec(e) || [])[1] || "";
+      const sum = (/<summary>([\s\S]*?)<\/summary>/.exec(e) || [])[1] || "";
+      return {
+        title: cut(title.replace(/\s+/g, " "), 130),
+        snippet: cut(sum.replace(/\s+/g, " "), 240),
+        url: id.trim(),
+        meta: "arXiv",
+      };
+    });
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+type CrossRef = { message?: { items?: Array<{ title?: string[]; DOI?: string; "container-title"?: string[]; issued?: { "date-parts"?: number[][] }; abstract?: string }> } };
+
+async function crossref(q: Q): Promise<SourceHit[]> {
+  if (!q.latin) return [];
+  const d = await jget<CrossRef>(
+    "https://api.crossref.org/works?rows=3&select=title,DOI,container-title,issued&query=" + encodeURIComponent(q.latin)
+  );
+  const items = (d && d.message && d.message.items) || [];
+  return items
+    .filter((x) => x.title && x.title[0])
+    .slice(0, 3)
+    .map((x) => {
+      const year = x.issued && x.issued["date-parts"] && x.issued["date-parts"][0] ? x.issued["date-parts"][0][0] : undefined;
+      return {
+        title: cut(x.title ? x.title[0] : "", 130),
+        snippet: (x["container-title"] && x["container-title"][0] ? x["container-title"][0] : "Crossref") + (year ? " · " + year : ""),
+        url: x.DOI ? "https://doi.org/" + x.DOI : undefined,
+        meta: "Crossref",
+      };
+    });
+}
+
+/* ----------------------- Stack Overflow / GitHub / npm ----------------------- */
+
+type SO = { items?: Array<{ title?: string; link?: string; score?: number; is_answered?: boolean; body?: string }> };
+
+async function stackoverflow(q: Q): Promise<SourceHit[]> {
+  if (!q.latin) return [];
+  const d = await jget<SO>(
+    "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&site=stackoverflow&pagesize=3&filter=default&q=" +
+      encodeURIComponent(q.latin)
+  );
+  const items = (d && d.items) || [];
+  return items.slice(0, 3).map((x) => ({
+    title: cut((x.title || "").replace(/&quot;/g, '"'), 120),
+    snippet: "SO" + (x.score !== undefined ? " · " + x.score + " نقطة" : "") + (x.is_answered ? " · فيه جواب" : ""),
+    url: x.link,
+    meta: "Stack Overflow",
+  }));
+}
+
+type GH = { items?: Array<{ full_name?: string; html_url?: string; description?: string; stargazers_count?: number; language?: string }> };
+
+async function github(q: Q): Promise<SourceHit[]> {
+  if (!q.latin) return [];
+  const d = await jget<GH>("https://api.github.com/search/repositories?per_page=3&sort=stars&q=" + encodeURIComponent(q.latin));
+  const items = (d && d.items) || [];
+  return items.slice(0, 3).map((x) => ({
+    title: (x.full_name || "") + " ★" + (x.stargazers_count ?? 0),
+    snippet: cut(x.description || "", 160) + (x.language ? " · " + x.language : ""),
+    url: x.html_url,
+    meta: "GitHub",
+  }));
+}
+
+type NPM = { objects?: Array<{ package?: { name?: string; description?: string; version?: string; links?: { npm?: string } } }> };
+
+async function npm(q: Q): Promise<SourceHit[]> {
+  if (!q.latin) return [];
+  const d = await jget<NPM>("https://registry.npmjs.org/-/v1/search?size=3&text=" + encodeURIComponent(q.latin));
+  const objs = (d && d.objects) || [];
+  return objs.slice(0, 3).map((x) => ({
+    title: (x.package && x.package.name ? x.package.name : "") + " v" + (x.package && x.package.version ? x.package.version : ""),
+    snippet: cut((x.package && x.package.description) || "", 160),
+    url: x.package && x.package.links && x.package.links.npm ? x.package.links.npm : "https://www.npmjs.com/package/" + (x.package ? x.package.name : ""),
+    meta: "npm",
+  }));
+}
+
+/* ---------------------- CoinGecko / gold / Yahoo ---------------------- */
+
+type CG = Array<{ name?: string; symbol?: string; current_price?: number; price_change_percentage_24h?: number; market_cap?: number }>;
+
+async function coingecko(q: Q): Promise<SourceHit[]> {
+  const map: Array<[string[], string]> = [
+    [["بيتكوين", "bitcoin", "btc"], "bitcoin"],
+    [["ايثيريوم", "إيثريوم", "ethereum", "eth"], "ethereum"],
+    [["سولانا", "solana"], "solana"],
+    [["دوج", "dogecoin"], "dogecoin"],
+    [["ريبل", "xrp"], "ripple"],
+    [["بينانس", "bnb"], "binancecoin"],
+  ];
+  let id = "bitcoin";
+  for (const [keys, cid] of map) if (matches(q.norm, keys)) { id = cid; break; }
+  const d = await jget<CG>(
+    "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=" + id + "&per_page=1&page=1"
+  );
+  const c = d && d[0];
+  if (!c) return [];
+  return [
+    {
+      title: (c.name || id) + " (" + (c.symbol || "").toUpperCase() + ")",
+      snippet:
+        "السعر " + (c.current_price ?? "?") + " $ · تغير 24س " + (c.price_change_percentage_24h ?? 0).toFixed(2) + "%" +
+        (c.market_cap ? " · القيمة السوقية " + Math.round(c.market_cap / 1e9) + "B$" : ""),
+      url: "https://www.coingecko.com/en/coins/" + id,
+      meta: "CoinGecko",
+    },
+  ];
+}
+
+type Gold = { name?: string; price?: number; updatedAtReadable?: string };
+
+async function goldPrice(q: Q): Promise<SourceHit[]> {
+  const isGold = matches(q.norm, ["ذهب", "gold", "xau"]);
+  const isSilver = matches(q.norm, ["فضة", "فضه", "silver", "xag"]);
+  if (!isGold && !isSilver) return [];
+  const sym = isSilver ? "XAG" : "XAU";
+  const d = await jget<Gold>("https://api.gold-api.com/price/" + sym);
+  if (!d || d.price === undefined) return [];
+  return [
+    {
+      title: (d.name || sym) + " (أونصة)",
+      snippet: "السعر " + d.price.toFixed(2) + " $ " + (d.updatedAtReadable ? "· " + d.updatedAtReadable : ""),
+      url: "https://gold-api.com",
+      meta: "gold-api",
+    },
+  ];
+}
+
+type YF = { chart?: { result?: Array<{ meta?: { symbol?: string; regularMarketPrice?: number; previousClose?: number; currency?: string; fullExchangeName?: string } }> } };
+
+async function yahooFinance(q: Q): Promise<SourceHit[]> {
+  const sym = q.latin.toUpperCase().split(" ").filter((w) => /^[A-Z.\-]{1,6}$/.test(w))[0];
+  if (!sym) return [];
+  const d = await jget<YF>("https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(sym) + "?range=1d&interval=1d");
+  const m = d && d.chart && d.chart.result && d.chart.result[0] && d.chart.result[0].meta;
+  if (!m || m.regularMarketPrice === undefined) return [];
+  const chg = m.previousClose ? ((m.regularMarketPrice - m.previousClose) / m.previousClose) * 100 : 0;
+  return [
+    {
+      title: (m.symbol || sym) + " · " + (m.fullExchangeName || ""),
+      snippet: "السعر " + m.regularMarketPrice + " " + (m.currency || "") + " · " + chg.toFixed(2) + "%",
+      url: "https://finance.yahoo.com/quote/" + (m.symbol || sym),
+      meta: "Yahoo Finance",
+    },
+  ];
+}
+
+/* --------------------------- Currency --------------------------- */
+
+type ER = { result?: string; base_code?: string; rates?: Record<string, number>; time_last_update_utc?: string };
+
+async function currency(q: Q): Promise<SourceHit[]> {
+  const codes: Array<[string[], string]> = [
+    [["دولار", "dollar", "usd"], "USD"],
+    [["يورو", "euro", "eur"], "EUR"],
+    [["دينار جزائري", "dzd", "dz"], "DZD"],
+    [["دينار", "dinar"], "DZD"],
+    [["جنيه", "egp"], "EGP"],
+    [["درهم", "mad"], "MAD"],
+    [["ريال", "sar"], "SAR"],
+    [["ليرة", "try"], "TRY"],
+    [["دولار كندي", "cad"], "CAD"],
+    [["جنيه استرليني", "gbp", "pound"], "GBP"],
+  ];
+  let base = "USD";
+  for (const [keys, code] of codes) if (matches(q.norm, keys)) { base = code; break; }
+  const d = await jget<ER>("https://open.er-api.com/v6/latest/" + base);
+  if (!d || !d.rates) return [];
+  const want = ["DZD", "EUR", "USD", "GBP", "TND", "MAD", "SAR", "AED", "EGP", "TRY", "CAD"].filter((c) => c !== base);
+  const parts = want.slice(0, 6).map((c) => c + " " + (d.rates && d.rates[c] !== undefined ? (d.rates[c] as number).toFixed(4) : "?"));
+  return [
+    {
+      title: "أسعار الصرف مقابل " + base,
+      snippet: parts.join(" · ") + (d.time_last_update_utc ? " · تحديث " + d.time_last_update_utc.slice(0, 16) : ""),
+      url: "https://www.exchangerate-api.com",
+      meta: "exchangerate-api",
+    },
+  ];
+}
+
+/* --------------------------- World Bank --------------------------- */
+
+type WBRow = { date?: string; value?: number | null };
+type WB = [unknown, WBRow[]];
+
+async function worldBank(q: Q): Promise<SourceHit[]> {
+  if (!q.latin) return [];
+  const iso = /(?:^|\s)([A-Za-z]{2,3})(?:\s|$)/.exec(q.latin);
+  const code = iso ? iso[1].toUpperCase() : "DZA";
+  const countries: Record<string, string> = {
+    DZ: "DZA", DZA: "DZA", EG: "EGY", MA: "MAR", TN: "TUN", SA: "SAU", US: "USA", FR: "FRA", TR: "TUR", AE: "ARE",
+  };
+  const c = countries[code] || code;
+  const [gdp, pop] = await Promise.all([
+    jget<WB>("https://api.worldbank.org/v2/country/" + c + "/indicator/NY.GDP.MKTP.CD?format=json&per_page=2&mrnev=1"),
+    jget<WB>("https://api.worldbank.org/v2/country/" + c + "/indicator/SP.POP.TOTL?format=json&per_page=2&mrnev=1"),
+  ]);
+  const out: SourceHit[] = [];
+  const pick = (d: WB | null): { v?: number; y?: string } => {
+    if (!d || !Array.isArray(d[1]) || !d[1][0]) return {};
+    return { v: d[1][0].value ?? undefined, y: d[1][0].date };
+  };
+  const g = pick(gdp);
+  const p = pick(pop);
+  const bits: string[] = [];
+  if (g.v) bits.push("الناتج المحلي " + Math.round(g.v / 1e9) + " مليار $ (" + g.y + ")");
+  if (p.v) bits.push("السكان " + p.v.toLocaleString("en-US") + " (" + p.y + ")");
+  if (bits.length) out.push({ title: "إحصائيات " + c, snippet: bits.join(" · "), url: "https://data.worldbank.org/country/" + c, meta: "World Bank" });
+  return out;
+}
+
+/* --------------------------- Open Library --------------------------- */
+
+type OL = { docs?: Array<{ title?: string; author_name?: string[]; first_publish_year?: number; key?: string }> };
+
+async function openLibrary(q: Q): Promise<SourceHit[]> {
+  const term = q.clean || q.raw;
+  const d = await jget<OL>("https://openlibrary.org/search.json?limit=3&fields=title,author_name,first_publish_year,key&q=" + encodeURIComponent(term));
+  const docs = (d && d.docs) || [];
+  return docs.slice(0, 3).map((x) => ({
+    title: cut(x.title || "", 110),
+    snippet: (x.author_name ? x.author_name.slice(0, 2).join(", ") : "") + (x.first_publish_year ? " · " + x.first_publish_year : ""),
+    url: x.key ? "https://openlibrary.org" + x.key : "https://openlibrary.org",
+    meta: "Open Library",
+  }));
+}
+
+/* --------------------------- Quran --------------------------- */
+
+export function quranTerm(raw: string): string {
+  let s = cleanQueryLight(raw);
+  s = s.replace(/[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]/g, "");
+  s = s.replace(/(شنو|واش|شكون|كيفاش|علاش|قداش|هي|هو|يا|من|في|على|عن|إلى|الى|لي|اللي|تاع|آيات|ايات|آية|اية|أية|الآيات|الايات|سورة|سوره|القرآن|القران|قرآن|قران|الكريم|فال|في ال)+/g, " ");
+  const words = s.split(/\s+/).map((w) => normalizeAr(w).replace(/[^\u0621-\u064A]/g, "")).filter((w) => w.length >= 3);
+  return words.slice(0, 2).join(" ");
+}
+
+type QuranMatch = { text?: string; numberInSurah?: number; surah?: { name?: string; number?: number } };
+type Quran = { code?: number; data?: { count?: number; ayahs?: QuranMatch[]; matches?: QuranMatch[] } };
+
+async function quran(q: Q): Promise<SourceHit[]> {
+  const term = quranTerm(q.raw);
+  if (!term) return [];
+  const d = await jget<Quran>("https://api.alquran.cloud/v1/search/" + encodeURIComponent(term) + "/all/ar", 6000);
+  const ayahs = (d && d.data && (d.data.matches || d.data.ayahs)) || [];
+  if (!ayahs.length) return [];
+  const uniq: QuranMatch[] = [];
+  const seenKey = new Set<string>();
+  for (const a of ayahs) {
+    const k = String((a.surah && a.surah.number) || 0) + ":" + String(a.numberInSurah || 0);
+    if (seenKey.has(k)) continue;
+    seenKey.add(k);
+    uniq.push(a);
+    if (uniq.length >= 3) break;
+  }
+  return uniq.map((a) => ({
+    title: (a.surah && a.surah.name ? a.surah.name : "") + " — الآية " + (a.numberInSurah ?? ""),
+    snippet: cut(a.text || "", 220),
+    url: "https://quran.com/" + (a.surah && a.surah.number ? a.surah.number : 1) + "/" + (a.numberInSurah ?? 1),
+    meta: "alquran.cloud",
+  }));
+}
+
+/* --------------------------- Aladhan prayer --------------------------- */
+
+type Adhan = { data?: { timings?: Record<string, string>; date?: { readable?: string; hijri?: { date?: string } }; meta?: { timezone?: string } } };
+
+async function prayer(q: Q): Promise<SourceHit[]> {
+  const place =
+    dropTokens(cleanQueryLight(q.raw), [
+      "مواقيت", "الصلاة", "صلاه", "صلاة", "الاذان", "الأذان", "اذان", "أذان", "prayer", "salah", "times",
+      "اليوم", "الآن", "الان", "في", "فـ", "ف", "ب", "على", "من", "هل",
+    ]) || "Setif";
+  const d = await jget<Adhan>(
+    "https://api.aladhan.com/v1/timingsByCity?city=" + encodeURIComponent(place) + "&country=Algeria&method=3"
+  );
+  const t = d && d.data && d.data.timings;
+  if (!t) return [];
+  const keep = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"];
+  return [
+    {
+      title: "مواقيت الصلاة — " + place,
+      snippet: keep.map((k) => k + " " + (t[k] || "?")).join(" · ") + (d && d.data && d.data.date && d.data.date.readable ? " · " + d.data.date.readable : ""),
+      url: "https://aladhan.com/prayer-times-api",
+      meta: "Aladhan",
+    },
+  ];
+}
+
+/* --------------------------- dictionary --------------------------- */
+
+type Dict = Array<{ word?: string; phonetic?: string; meanings?: Array<{ partOfSpeech?: string; definitions?: Array<{ definition?: string }> }> }>;
+
+async function dictionary(q: Q): Promise<SourceHit[]> {
+  const w = q.latin.split(" ").filter((x) => /^[a-zA-Z-]{3,}$/.test(x))[0];
+  if (!w) return [];
+  const d = await jget<Dict>("https://api.dictionaryapi.dev/api/v2/entries/en/" + encodeURIComponent(w));
+  const e = d && d[0];
+  if (!e) return [];
+  const def = e.meanings && e.meanings[0] && e.meanings[0].definitions && e.meanings[0].definitions[0];
+  return [
+    {
+      title: (e.word || w) + (e.phonetic ? " " + e.phonetic : ""),
+      snippet: cut((def && def.definition) || "", 240),
+      url: "https://api.dictionaryapi.dev",
+      meta: "dictionaryapi.dev",
+    },
+  ];
+}
+
+/* --------------------------- Hacker News --------------------------- */
+
+type HN = { hits?: Array<{ title?: string; url?: string; objectID?: string; points?: number; created_at?: string }> };
+
+async function hackerNews(q: Q): Promise<SourceHit[]> {
+  if (!q.latin) return [];
+  const d = await jget<HN>("https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=3&query=" + encodeURIComponent(q.latin));
+  const hits = (d && d.hits) || [];
+  return hits.slice(0, 3).map((h) => ({
+    title: cut(h.title || "", 120),
+    snippet: "Hacker News" + (h.points !== undefined ? " · " + h.points + " نقطة" : "") + (h.created_at ? " · " + h.created_at.slice(0, 10) : ""),
+    url: h.url || "https://news.ycombinator.com/item?id=" + (h.objectID || ""),
+    meta: "Hacker News",
+  }));
+}
+
+/* --------------------------- providers registry --------------------------- */
+
+export const PROVIDERS: Provider[] = [
+  {
+    id: "weather", label: "Open-Meteo", field: "الطقس",
+    keys: ["طقس", "الطقس", "جو", "مطر", "ثلج", "حرارة", "حراره", "درجة الحرارة", "weather", "forecast", "temperature", "rain", "snow", "humidity", "ريح", "wind"],
+    run: openMeteo,
+  },
+  {
+    id: "places", label: "OpenStreetMap", field: "الأماكن والخرائط",
+    keys: ["فين", "وين", "كاين", "كاينة", "مكان", "عنوان", "خريطة", "خريطه", "موقع", "قريب", "where", "location", "address", "map", "near", "coordinates"],
+    run: osm,
+  },
+  {
+    id: "health", label: "PubMed", field: "الطب والصحة",
+    keys: ["مرض", "مرضى", "علاج", "دواء", "أدوية", "ادوية", "أعراض", "اعراض", "صحة", "صحه", "طب", "سرطان", "سكري", "ضغط", "فيتامين", "حامل", "التهاب", "health", "disease", "treatment", "symptom", "drug", "medicine", "therapy", "clinical", "diabetes", "cancer"],
+    run: pubmed,
+  },
+  {
+    id: "science", label: "arXiv + Crossref", field: "الأبحاث العلمية",
+    keys: ["بحث علمي", "ورقة", "ورقه", "دراسة", "دراسه", "أبحاث", "ابحاث", "paper", "research", "arxiv", "preprint", "study", "journal", "citation"],
+    run: async (q) => {
+      const [a, b] = await Promise.all([arxiv(q), crossref(q)]);
+      return [...a.slice(0, 2), ...b.slice(0, 2)];
+    },
+  },
+  {
+    id: "code", label: "Stack Overflow + GitHub + npm", field: "البرمجة",
+    keys: ["كود", "برمجة", "برمجه", "خطأ", "خطا", "دالة", "داله", "مكتبة", "مكتبه", "code", "error", "bug", "exception", "function", "library", "python", "javascript", "typescript", "react", "nextjs", "next.js", "sql", "npm", "api", "css", "html", "docker", "git"],
+    run: async (q) => {
+      const [a, b, c] = await Promise.all([stackoverflow(q), github(q), npm(q)]);
+      return [...a.slice(0, 2), ...b.slice(0, 1), ...c.slice(0, 1)];
+    },
+  },
+  {
+    id: "crypto", label: "CoinGecko", field: "العملات الرقمية",
+    keys: ["بيتكوين", "بتكوين", "عملة رقمية", "عمله رقميه", "كريبتو", "bitcoin", "btc", "crypto", "ethereum", "ايثيريوم", "blockchain", "سولانا", "دوج"],
+    run: coingecko,
+  },
+  {
+    id: "gold", label: "gold-api", field: "الذهب والفضة",
+    keys: ["ذهب", "الذهب", "فضة", "فضه", "gold", "silver", "xau", "xag"],
+    run: goldPrice,
+  },
+  {
+    id: "stocks", label: "Yahoo Finance", field: "الأسهم",
+    keys: ["سهم", "أسهم", "اسهم", "بورصة", "بورصه", "stock", "stocks", "nasdaq", "ticker", "share price"],
+    run: yahooFinance,
+  },
+  {
+    id: "currency", label: "exchangerate-api", field: "أسعار الصرف",
+    keys: ["صرف", "عملة", "عمله", "دولار", "يورو", "دينار", "درهم", "ريال", "currency", "exchange rate", "usd", "eur", "dzd", "convert"],
+    run: currency,
+  },
+  {
+    id: "countries", label: "World Bank", field: "إحصائيات الدول",
+    keys: ["ناتج محلي", "سكان", "تعداد", "بطالة", "بطاله", "تضخم", "اقتصاد", "gdp", "population", "inflation", "unemployment", "economy", "world bank"],
+    run: worldBank,
+  },
+  {
+    id: "books", label: "Open Library", field: "الكتب",
+    keys: ["كتاب", "كتب", "مؤلف", "رواية", "روايه", "book", "author", "novel", "isbn", "ebook"],
+    run: openLibrary,
+  },
+  {
+    id: "quran", label: "alquran.cloud", field: "القرآن",
+    keys: ["قرآن", "قران", "القرآن", "القران", "سورة", "سوره", "آية", "اية", "آيات", "ايات", "تفسير", "quran", "surah", "verse", "ayah"],
+    run: quran,
+  },
+  {
+    id: "prayer", label: "Aladhan", field: "مواقيت الصلاة",
+    keys: ["صلاة", "صلاه", "الصلاة", "مواقيت", "أذان", "اذان", "فجر", "مغرب", "عشاء", "prayer", "salah", "fajr", "maghrib"],
+    run: prayer,
+  },
+  {
+    id: "dictionary", label: "dictionaryapi.dev", field: "المعاني الإنجليزية",
+    keys: ["meaning", "definition", "synonym", "pronounce", "معنى", "تعريف"],
+    run: dictionary,
+  },
+  {
+    id: "tech", label: "Hacker News", field: "أخبار التقنية",
+    keys: ["تقنية", "تقنيه", "ذكاء اصطناعي", "ذكاء صناعي", "نموذج", "نماذج", "llm", "ai", "startup", "tech", "gpt", "chatgpt", "openai", "gemini", "claude", "hacker"],
+    run: hackerNews,
+  },
+];
+
+export function pickSources(raw: string): Provider[] {
+  const q = buildQuery(raw);
+  const out: Provider[] = [];
+  for (const p of PROVIDERS) if (matches(q.norm, p.keys)) out.push(p);
+  return out.slice(0, 3);
+}
+
+/* --------------------------- block builder --------------------------- */
+
+const FRESH = ["سعر", "أسعار", "اسعار", "بكم", "اليوم", "الآن", "الان", "آخر", "اخر", "جديد", "أخبار", "اخبار", "نتيجة", "نتيجه", "مباراة", "مباراه", "price", "today", "now", "latest", "news", "current", "2026", "2025"];
+
+function isFresh(raw: string): boolean {
+  const n = normalizeAr(raw);
+  return FRESH.some((k) => n.includes(normalizeAr(k)));
+}
+
+const GROUP_LABEL: Record<string, string> = {
+  "أخبار": "أخبار ومواقع إخبارية",
+  "ويكيبيديا": "ويكيبيديا",
+  "DuckDuckGo": "DuckDuckGo",
+  "Tavily": "بحث ويب (Tavily)",
+  "Marginalia": "Marginalia",
+};
+
+function webGroups(hits: WebHit[]): SourceGroup[] {
+  const byKey = new Map<string, SourceGroup>();
+  for (const h of hits) {
+    const base = h.provider.includes("أخبار") ? "أخبار" : h.provider.split(" ")[0];
+    const key = base;
+    if (!byKey.has(key)) byKey.set(key, { label: GROUP_LABEL[key] || h.provider, field: "الويب", items: [] });
+    const g = byKey.get(key);
+    if (g && g.items.length < 3) g.items.push({ title: cut(h.title, 120), snippet: cut(h.snippet, 260), url: h.url, meta: h.date || h.provider });
+  }
+  return Array.from(byKey.values());
+}
+
+/* --------------------------- main --------------------------- */
+
+export async function gatherSources(raw: string, opts?: { maxGroups?: number; maxHits?: number; maxChars?: number }): Promise<GatheredSources> {
+  const query = (raw || "").trim();
+  if (query.length < 4) return { block: "", citations: [] };
+
+  const maxGroups = opts && opts.maxGroups ? opts.maxGroups : 4;
+  const maxHits = opts && opts.maxHits ? opts.maxHits : 6;
+  const maxChars = opts && opts.maxChars ? opts.maxChars : 2600;
+
+  const picked = pickSources(query);
+  const fresh = isFresh(query);
+
+  const [specials, web] = await Promise.all([
+    Promise.all(
+      picked.map(async (p) => {
+        try {
+          const items = await p.run(buildQuery(query));
+          return { label: p.label, field: p.field, items } as SourceGroup;
+        } catch {
+          return null;
+        }
+      })
+    ),
+    webSearch(query, 4500).catch((): WebHit[] => []),
+  ]);
+
+  const specialsOk: SourceGroup[] = specials.filter((g): g is SourceGroup => !!g && g.items.length > 0);
+
+  let webHits = web;
+  let wg = webGroups(web).filter((g) => g.items.length > 0);
+
+  // إذا كلشي خاوي → عاود البحث باستعلام مبسط
+  if (specialsOk.length === 0 && wg.length === 0) {
+    const simple = (cleanQuery(query) || query).split(" ").slice(0, 4).join(" ");
+    if (simple && simple !== query) {
+      webHits = await webSearch(simple, 4000).catch((): WebHit[] => []);
+      wg = webGroups(webHits).filter((g) => g.items.length > 0);
+    }
+  }
+
+  // ترتيب حسب نوع السؤال
+  const nq = normalizeAr(query);
+  const FACTUAL = ["من هو", "من هي", "شكون", "شنو هو", "وش هو", "ما هو", "ما هي", "ماهو", "وشمعنى", "تعريف", "who is", "what is", "define"];
+  const factual = FACTUAL.some((k) => nq.includes(normalizeAr(k)));
+
+  const isNews = (g: SourceGroup) => g.label.indexOf("أخبار") >= 0;
+  const newsG = wg.filter(isNews);
+  const wikiG = wg.filter((g) => g.label.indexOf("ويكيبيديا") >= 0);
+  const restG = wg.filter((g) => !isNews(g) && g.label.indexOf("ويكيبيديا") < 0);
+
+  // الأخبار ما تاخذش البلاصة كاملة: 2 نتائج برك كي ماهيش هي المصدر الوحيد
+  const capNews = (g: SourceGroup): SourceGroup => ({ ...g, items: g.items.slice(0, 2) });
+
+  let ordered: SourceGroup[];
+  const newsCapped = newsG.map(capNews);
+  if (factual) ordered = [...wikiG, ...specialsOk, ...restG, ...newsCapped];
+  else if (specialsOk.length > 0) ordered = [...specialsOk, ...wikiG, ...newsCapped, ...restG];
+  else ordered = [...newsCapped, ...wikiG, ...restG];
+
+  let groups: SourceGroup[] = ordered.slice(0, maxGroups);
+
+  // إذا كلشي بلا مقتطف، اقرا صفحة وحدة
+  const thin = groups.every((g) => g.items.every((i) => !i.snippet || i.snippet.length < 40));
+  if (thin) {
+    const first = webHits.find((h) => h.url && !/news\.google\.com/.test(h.url)) || webHits[0];
+    if (first && first.url) {
+      const txt = await readPage(first.url, 3000, 900).catch(() => "");
+      if (txt.length > 120) {
+        groups.push({ label: "مقتطف من الصفحة", field: "الويب", items: [{ title: cut(first.title, 110), snippet: cut(txt, 700), url: first.url }] });
+      }
+    }
+  }
+
+  if (groups.length === 0) return { block: "", citations: [] };
+
+  const lines: string[] = [];
+  let n = 0;
+  let used = 0;
+  for (const g of groups) {
+    const head = "## " + g.label + " (" + g.field + ")";
+    const body: string[] = [];
+    for (const it of g.items) {
+      if (n >= maxHits || used >= maxChars) break;
+      n += 1;
+      const line =
+        "[" + n + "] " + it.title +
+        (it.meta ? " — " + it.meta : "") +
+        (it.snippet ? "\n    " + cut(it.snippet, 320) : "") +
+        (it.url ? "\n    " + it.url : "");
+      used += line.length;
+      body.push(line);
+    }
+    if (body.length) lines.push(head + "\n" + body.join("\n"));
+    if (n >= maxHits || used >= maxChars) break;
+  }
+
+  if (!lines.length) {
+    return { block: "", citations: [] };
+  }
+
+  const block =
+    "\n\n=== مصادر حقيقية من الإنترنت (استعملها في الجواب) ===\n" +
+    lines.join("\n\n") +
+    "\n\nقواعد إلزامية:\n" +
+    "1) استند على هاد المصادر في الأرقام والتواريخ والأسماء والحقائق، وما تزيدش معلومة ماهيش فيهم إذا كانت حديثة أو رقمية.\n" +
+    "2) بعد كل معلومة مأخوذة من مصدر، اكتب رقمه بين قوسين مربعين مثل [1] ولا [2].\n" +
+    "3) إذا المصادر ما كفاوش ولا تناقضو، قولها بصراحة: «المصادر المتوفرة ما كتفصلش» — وما تخترعش.\n" +
+    "4) ما تكتبش روابط المصادر في آخر الجواب، غير الأرقام [n] وسط الكلام.\n" +
+    "5) جاوب بنفس لغة السؤال وبأسلوب طبيعي، ماشي نسخ ولصق من المصادر.";
+
+  return { block, citations: groups };
+}
+
+/* متوافق مع النسخة القديمة */
+export { env };
