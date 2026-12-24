@@ -121,16 +121,30 @@ export function MessageRow({ m, onRetry }: { m: Msg; onRetry: (text: string) => 
         >
           {m.meta?.attachments && m.meta.attachments.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-1.5">
-              {m.meta.attachments.map((att, i) => (
-                <div
-                  key={att.name + i}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 backdrop-blur-xs px-2 py-0.5 text-xs font-medium text-white"
-                >
-                  <span>📄</span>
-                  <span className="truncate max-w-[180px]">{att.name}</span>
-                  <span className="text-[10px] opacity-75">({Math.round(att.size / 1024)} KB)</span>
-                </div>
-              ))}
+              {m.meta.attachments.map((att, i) =>
+                (att.type ?? "").startsWith("image/") &&
+                (att.content ?? "").startsWith("data:image/") ? (
+                  // 📷 الصورة الأصلية (قبل التعديل) — كتّضغط عليها باش تتفتح بحجمها
+                  <a key={att.name + i} href={att.content} target="_blank" rel="noreferrer" className="block">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={att.content}
+                      alt={att.name}
+                      className="max-h-52 w-auto rounded-xl border border-white/25 object-cover shadow-sm"
+                    />
+                    <span className="mt-1 block text-[10px] opacity-75">🖼️ قبل</span>
+                  </a>
+                ) : (
+                  <div
+                    key={att.name + i}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 backdrop-blur-xs px-2 py-0.5 text-xs font-medium text-white"
+                  >
+                    <span>📄</span>
+                    <span className="truncate max-w-[180px]">{att.name}</span>
+                    <span className="text-[10px] opacity-75">({Math.round(att.size / 1024)} KB)</span>
+                  </div>
+                ),
+              )}
             </div>
           )}
           <div className="whitespace-pre-wrap">{m.content}</div>
@@ -385,7 +399,8 @@ function ImageCard({ url, prompt }: { url: string; prompt: string }) {
   const { t } = useApp();
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
-  const src = attempt ? `${url}&r=${attempt}` : url;
+  // data: URLs (صور معدّلة) ما كتقبلش &r=
+  const src = attempt && !url.startsWith("data:") ? `${url}&r=${attempt}` : url;
 
   const downloadWatermarkedImage = async () => {
     try {
@@ -497,6 +512,7 @@ function ImageCard({ url, prompt }: { url: string; prompt: string }) {
       {state === "ok" && (
         <div className="mt-2 flex items-center justify-between gap-2">
           <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate max-w-sm">
+            <span className="me-1 font-semibold text-violet-500 dark:text-violet-400">✨ بعد</span>
             {prompt}
           </p>
           <button

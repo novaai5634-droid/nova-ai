@@ -12,9 +12,15 @@
  * و نوقف على أول واحد كيخدم — بلا ما نطيحو.
  */
 
-const MODEL = "@cf/black-forest-labs/flux-2-klein-9b";
+const MODEL = "@cf/black-forest-labs/flux-2-klein-9b"; // جودة عالية (~1545 neuron/تعديل)
+const MODEL_SDXL = "@cf/stabilityai/stable-diffusion-xl-base-1.0"; // img2img — كيدعم strength/steps
+export const MODELS = { flux: MODEL, sdxl: MODEL_SDXL };
 
-export type EditResult = { ok: true; dataUrl: string; model: string } | { ok: false; reason: string };
+export type EditEngine = "auto" | "flux" | "sdxl";
+
+export type EditResult =
+  | { ok: true; dataUrl: string; model: string; neurons?: number }
+  | { ok: false; reason: string };
 
 const ACCOUNT_KEYS = [
   "CLOUDFLARE_ACCOUNT_ID",
@@ -134,8 +140,29 @@ export function parseDataUrl(input: string): { mime: string; bytes: Uint8Array; 
   }
 }
 
-function endpoint(accountId: string): string {
-  return `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${MODEL}`;
+function endpoint(accountId: string, model: string = MODEL): string {
+  return `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
+}
+
+/** Cloudflare كيرجّع الاستهلاك فـ هاد الـ header (باش نقيسو الحصة) */
+function readNeurons(res: Response): number | undefined {
+  const raw = res.headers.get("cf-ai-neurons");
+  if (!raw) return undefined;
+  const n = Number.parseFloat(raw);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : undefined;
+}
+
+/** إلا رجّع السيرفر صورة خام (SDXL كيرجّع binary ماشي JSON) */
+async function binaryToDataUrl(res: Response): Promise<string> {
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  const buf = await res.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let mime = ct.startsWith("image/") ? ct.split(";")[0] : "image/png";
+  const head = Buffer.from(bytes.slice(0, 8)).toString("base64");
+  if (head.startsWith("/9j/")) mime = "image/jpeg";
+  else if (head.startsWith("iVBORw0KGgo")) mime = "image/png";
+  else if (head.startsWith("UklGR")) mime = "image/webp";
+  return `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`;
 }
 
 type CFResponse = {
@@ -155,18 +182,15 @@ function pickImage(raw: unknown): string {
 /**
  * كيعدّل صورة: imageDataUrl (data:image/...;base64,...) + تعليمة.
  */
-export async function editImage(imageDataUrl: string, prompt: string): Promise<EditResult> {
-  const discovered = discoverCloudflare();
-  const accountId = discovered.accountId;
-  const token = discovered.token;
-  if (!accountId || !token) return { ok: false, reason: "not_configured" };
-
-  const parsed = parseDataUrl(imageDataUrl);
-  if (!parsed) return { ok: false, reason: "bad_image" };
-  if (parsed.bytes.length > 4_500_000) return { ok: false, reason: "too_large" };
-
-  const cleanPrompt = (prompt || "").replace(/\s+/g, " ").trim().slice(0, 500) || "improve this photo";
-  const url = endpoint(accountId);
+/** FLUX.2 [klein] — فهم تعليمات قوي، ولكن غالي فـ الحصة */
+async function editWithFlux(
+  imageDataUrl: string,
+  parsed: { mime: string; bytes: Uint8Array; buffer: ArrayBuffer },
+  cleanPrompt: string,
+  accountId: string,
+  token: string,
+): Promise<EditResult> {
+  const url = endpoint(accountId, MODEL);
   const auth = { authorization: `Bearer ${token}` } as Record<string, string>;
   const ext = parsed.mime.includes("png") ? "png" : parsed.mime.includes("webp") ? "webp" : "jpg";
 
@@ -240,8 +264,8 @@ export async function editImage(imageDataUrl: string, prompt: string): Promise<E
       }
       const img = pickImage(data?.result) || pickImage(data);
       if (img) {
-        const mime = img.startsWith("data:") ? "" : "image/png";
-        return { ok: true, dataUrl: img.startsWith("data:") ? img : `data:${mime};base64,${img}`, model: MODEL };
+        const dataUrl = img.startsWith("data:") ? img : `data:${sniffMime(img)};base64,${img}`;
+        return { ok: true, dataUrl: normDataUrl(dataUrl), model: MODEL, neurons: readNeurons(res) };
       }
       lastError = `${attempt.name}: no image in response`;
     } catch (e) {
@@ -250,6 +274,111 @@ export async function editImage(imageDataUrl: string, prompt: string): Promise<E
   }
 
   return { ok: false, reason: lastError };
+}
+
+/** SDXL base — img2img رخيص، كيتبع الستايل و التعديلات البسيطة (ماشي تعليمات معقدة) */
+async function editWithSdxl(
+  parsed: { mime: string; bytes: Uint8Array; buffer: ArrayBuffer },
+  cleanPrompt: string,
+  accountId: string,
+  token: string,
+): Promise<EditResult> {
+  const url = endpoint(accountId, MODEL_SDXL);
+  const auth = { authorization: `Bearer ${token}` } as Record<string, string>;
+  const body = {
+    prompt: cleanPrompt,
+    negative_prompt: "blurry, low quality, distorted face, extra limbs, watermark, text",
+    image_b64: Buffer.from(parsed.bytes).toString("base64"),
+    num_steps: 20,
+    strength: 0.85,
+    guidance: 7.5,
+  };
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (res.ok && ct.startsWith("image/")) {
+      const dataUrl = await binaryToDataUrl(res);
+      return { ok: true, dataUrl, model: MODEL_SDXL, neurons: readNeurons(res) };
+    }
+    const text = await res.text();
+    // شي مرات كيرجع JSON فيه base64
+    try {
+      const j = JSON.parse(text) as CFResponse;
+      const img = pickImage(j?.result) || pickImage(j);
+      if (img) {
+        const dataUrl = img.startsWith("data:") ? img : `data:${sniffMime(img)};base64,${img}`;
+        return { ok: true, dataUrl: normDataUrl(dataUrl), model: MODEL_SDXL, neurons: readNeurons(res) };
+      }
+    } catch {
+      /* ماشي JSON */
+    }
+    return { ok: false, reason: `sdxl: HTTP ${res.status} ${text.slice(0, 120)}` };
+  } catch (e) {
+    return { ok: false, reason: `sdxl: ${e instanceof Error ? e.message : "network"}` };
+  }
+}
+
+/**
+ * كيعدّل صورة: imageDataUrl (data:image/...;base64,...) + تعليمة.
+ * engine: auto (المتغير EDIT_ENGINE ولا flux) · flux · sdxl
+ */
+export async function editImage(
+  imageDataUrl: string,
+  prompt: string,
+  engine: EditEngine = "auto",
+): Promise<EditResult> {
+  const discovered = discoverCloudflare();
+  const accountId = discovered.accountId;
+  const token = discovered.token;
+  if (!accountId || !token) return { ok: false, reason: "not_configured" };
+
+  const parsed = parseDataUrl(imageDataUrl);
+  if (!parsed) return { ok: false, reason: "bad_image" };
+  if (parsed.bytes.length > 4_500_000) return { ok: false, reason: "too_large" };
+
+  const cleanPrompt = (prompt || "").replace(/\s+/g, " ").trim().slice(0, 500) || "improve this photo";
+
+  const envEngine = (process.env.EDIT_ENGINE ?? "").trim().toLowerCase();
+  let first: EditEngine = engine;
+  if (first === "auto") first = envEngine === "sdxl" ? "sdxl" : "flux";
+  const second: EditEngine = first === "flux" ? "sdxl" : "flux";
+
+  const run = (which: EditEngine) =>
+    which === "sdxl"
+      ? editWithSdxl(parsed, cleanPrompt, accountId, token)
+      : editWithFlux(imageDataUrl, parsed, cleanPrompt, accountId, token);
+
+  const firstOut = await run(first);
+  if (firstOut.ok) return firstOut;
+
+  // إلا فشل الأول (حصة/موديل) — كنجرّبو الآخر قبل ما نطيحو
+  const secondOut = await run(second);
+  if (secondOut.ok) return secondOut;
+
+  return { ok: false, reason: firstOut.reason };
+}
+
+/** كيكشف نوع الصورة من أول بايتات (Cloudflare كيرجّع JPEG و كيقول PNG) */
+function sniffMime(b64: string): string {
+  if (b64.startsWith("/9j/")) return "image/jpeg";
+  if (b64.startsWith("iVBORw0KGgo")) return "image/png";
+  if (b64.startsWith("R0lGOD")) return "image/gif";
+  if (b64.startsWith("UklGR")) return "image/webp";
+  return "image/png";
+}
+
+/** كيصلّح البادئة باش تطابق المحتوى الحقيقي */
+function normDataUrl(dataUrl: string): string {
+  const i = dataUrl.indexOf(",");
+  if (i === -1) return dataUrl;
+  const head = dataUrl.slice(0, i);
+  if (!head.startsWith("data:image/")) return dataUrl;
+  const real = sniffMime(dataUrl.slice(i + 1));
+  return `data:${real};base64,` + dataUrl.slice(i + 1);
 }
 
 function base64Only(dataUrl: string): string {
