@@ -203,6 +203,9 @@ export function MessageRow({ m, onRetry }: { m: Msg; onRetry: (text: string) => 
           ) : (
             <>
               {m.content ? <Markdown>{m.content}</Markdown> : null}
+              {m.streaming ? (
+                <span className="ml-0.5 inline-block h-4 w-[2px] animate-pulse rounded-full bg-current align-middle opacity-70" />
+              ) : null}
               {m.meta?.image && <ImageCard url={m.meta.image.url} prompt={m.meta.image.prompt} />}
             </>
           )}

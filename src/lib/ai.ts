@@ -652,6 +652,101 @@ async function runCascade(
   return { content: null, rateLimited };
 }
 
+/**
+ * بثّ تدريجي (SSE): كيجرّب نفس ترتيب المزوّدين و كيبعت النص كيما كيوصل.
+ * إذا حتى مزوّد ما عرفش يبثّ، كيرجع للطريقة العادية و كيبعت الجواب كامل مرّة وحدة.
+ */
+export async function callAIStream(
+  messages: ChatMsg[],
+  opts: Opts,
+  onDelta: (delta: string) => void,
+): Promise<string> {
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  const candidates = getProviderCandidates().filter((c) => c.type !== "anthropic");
+
+  for (const candidate of candidates) {
+    if (Date.now() > deadline) break;
+    if (isCoolingDown(candidate.id)) continue;
+    const budget = Math.min(REQUEST_TIMEOUT_MS, Math.max(5_000, deadline - Date.now()));
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), budget);
+    try {
+      const payload: Record<string, unknown> = {
+        model: candidate.model,
+        messages,
+        stream: true,
+      };
+      if (candidate.supportsTemperature && opts.temperature !== undefined) {
+        payload.temperature = opts.temperature;
+      }
+
+      const res = await fetch(candidate.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${candidate.key}`,
+          ...(candidate.headers || {}),
+        },
+        body: JSON.stringify(payload),
+        signal: ac.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        if (res.status === 429 || res.status === 402 || res.status >= 500) penalize(candidate.id);
+        else if (res.status === 401 || res.status === 403) setCooldown(candidate.id, 10 * 60 * 1000);
+        if (DEBUG) console.warn(`[ai:stream] ${candidate.name} HTTP ${res.status} → cascade`);
+        continue;
+      }
+
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let full = "";
+      let started = false;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() ?? "";
+        for (const line of lines) {
+          const t = line.trim();
+          if (!t.startsWith("data:")) continue;
+          const body = t.slice(5).trim();
+          if (!body || body === "[DONE]") continue;
+          try {
+            const j = JSON.parse(body) as { choices?: { delta?: { content?: string } }[] };
+            const d = j.choices?.[0]?.delta?.content;
+            if (d) {
+              started = true;
+              full += d;
+              onDelta(d);
+            }
+          } catch {
+            /* سطر مقطوع — نتجاهلوه */
+          }
+        }
+      }
+
+      if (started && full.trim()) {
+        reward(candidate.id);
+        return full.trim();
+      }
+      if (DEBUG) console.warn(`[ai:stream] ${candidate.name} didn't stream → cascade`);
+    } catch {
+      /* جرّب المزوّد اللي مورا */
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // ما لقيناش مزوّد كيبثّ → الجواب كامل مرّة وحدة (المستعمل ما كيبقاش فارغ)
+  const whole = await callAI(messages, { ...opts, skipCache: true });
+  onDelta(whole);
+  return whole;
+}
+
 export async function callAI(messages: ChatMsg[], opts: Opts = {}): Promise<string> {
   // 1. Instant Cache Check
   const cacheKey = getCacheKey(messages);

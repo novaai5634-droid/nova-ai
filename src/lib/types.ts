@@ -33,6 +33,8 @@ export type Msg = {
   meta?: MsgMeta | null;
   error?: boolean;
   retryText?: string;
+  /** كيتكتب دابا (بثّ مباشر) */
+  streaming?: boolean;
 };
 
 export type HistoryItem = { id: string; service: string; title: string };

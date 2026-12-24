@@ -4,7 +4,13 @@ import { getSystemPoolStats } from "@/lib/ai";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+/**
+ * فحص الصحة.
+ * العام (بلا token): كيرجّع غير حالة قاعدة البيانات — بلا أسماء مزوّدين،
+ * بلا عدد مفاتيح، بلا أي تفاصيل داخلية.
+ * للتفاصيل: لازم HEALTH_TOKEN فـ env + header `x-health-token` ولا `?token=`.
+ */
+export async function GET(req: Request) {
   let dbOk = false;
   try {
     await db.execute(sql`select 1`);
@@ -13,14 +19,23 @@ export async function GET() {
     dbOk = false;
   }
 
-  const aiPool = getSystemPoolStats();
+  const status = dbOk ? 200 : 500;
+  const secret = process.env.HEALTH_TOKEN ?? "";
+  const url = new URL(req.url);
+  const given = req.headers.get("x-health-token") ?? url.searchParams.get("token") ?? "";
 
+  // بلا token مضبوط فـ البيئة → ما كاينش تفاصيل أبداً
+  if (!secret || given !== secret) {
+    return Response.json({ ok: dbOk }, { status });
+  }
+
+  const aiPool = getSystemPoolStats();
   return Response.json(
     {
       ok: dbOk,
       db: dbOk ? "connected" : "error",
       aiPool,
     },
-    { status: dbOk ? 200 : 500 },
+    { status },
   );
 }

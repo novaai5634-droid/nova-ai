@@ -287,14 +287,93 @@ function Workspace({
           locale,
           options: { responseStyle },
           attachments,
+          stream: true,
         }),
         signal: controller.signal,
       });
-      const data = (await res.json().catch(() => ({}))) as ChatResponse;
       if (res.status === 401) {
         onSignedOut();
         return;
       }
+
+      // ---------- بثّ تدريجي: النص كيبان كيما كيتولّد ----------
+      const isStream = (res.headers.get("content-type") || "").includes("text/event-stream");
+      if (isStream && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        const tempId = `s-${Date.now()}`;
+        let buf = "";
+        let acc = "";
+        let doneMeta: Msg["meta"] = null;
+        let failCode: string | null = null;
+        let finished = false;
+
+        setMessages((prev) => [...prev, { id: tempId, role: "assistant", content: "", streaming: true }]);
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const blocks = buf.split("\n\n");
+          buf = blocks.pop() ?? "";
+          for (const block of blocks) {
+            const lines = block.split("\n");
+            const ev = (lines.find((l) => l.startsWith("event:")) ?? "event: message").slice(6).trim();
+            const dataLine = lines.find((l) => l.startsWith("data:"));
+            if (!dataLine) continue;
+            let payload: Record<string, unknown> = {};
+            try {
+              payload = JSON.parse(dataLine.slice(5).trim()) as Record<string, unknown>;
+            } catch {
+              continue;
+            }
+            if (ev === "meta") {
+              const cid = payload.conversationId;
+              if (typeof cid === "string") setConvId(cid);
+            } else if (ev === "delta") {
+              const piece = payload.t;
+              if (typeof piece === "string" && piece) {
+                acc += piece;
+                const snapshot = acc;
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === tempId ? { ...m, content: snapshot } : m)),
+                );
+              }
+            } else if (ev === "done") {
+              const finalContent = typeof payload.content === "string" ? payload.content : acc;
+              doneMeta = (payload.meta ?? null) as Msg["meta"];
+              const finalId = typeof payload.assistantId === "string" ? payload.assistantId : tempId;
+              finished = true;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === tempId
+                    ? { ...m, id: finalId, content: finalContent, meta: doneMeta, streaming: false }
+                    : m,
+                ),
+              );
+            } else if (ev === "error") {
+              failCode = typeof payload.errorCode === "string" ? payload.errorCode : "failed";
+            }
+          }
+        }
+
+        if (failCode) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === tempId
+                ? { ...m, content: t(errorKey(failCode as string)), error: true, streaming: false, retryText: text }
+                : m,
+            ),
+          );
+        } else if (!finished) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === tempId ? { ...m, streaming: false } : m)),
+          );
+        }
+        return;
+      }
+
+      const data = (await res.json().catch(() => ({}))) as ChatResponse;
       if (data.conversationId) setConvId(data.conversationId);
       if (!res.ok || !data.assistant) {
         setMessages((prev) => [

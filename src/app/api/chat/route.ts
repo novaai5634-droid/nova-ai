@@ -3,8 +3,9 @@ import { buildImagePrompt } from "@/lib/nova-image-prompt"; // nova34
 import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { conversations, messages, type MessageMeta } from "@/db/schema";
-import { AIError, callAI, type ChatMsg } from "@/lib/ai";
-import { webSearch } from "@/lib/search";
+import { AIError, callAI, callAIStream, type ChatMsg } from "@/lib/ai";
+import { liveSearch } from "@/lib/search-live";
+import { isArabic } from "@/lib/web";
 import { IMAGE_SYSTEM, SIZES, STYLES, buildSystem } from "@/lib/prompts";
 import { gatherSources } from "@/lib/sources";
 import { applyMathHint } from "@/lib/math-tool";
@@ -26,6 +27,7 @@ type Body = {
   options?: Record<string, string>;
   locale?: string;
   attachments?: { name: string; size: number; type?: string; content?: string }[];
+  stream?: boolean;
 };
 
 /**
@@ -81,6 +83,7 @@ async function generate(
   options: Record<string, string>,
   history: ChatMsg[],
   locale: Locale,
+  onDelta?: (delta: string) => void,
 ): Promise<{ content: string; meta: MessageMeta | null }> {
   // ---------- Image generation ----------
   if (service === "image") {
@@ -127,24 +130,50 @@ async function generate(
   const { block: __srcBlock } = await gatherSources(text);
   const systemFinal = __srcBlock ? systemWithHint + String.fromCharCode(10, 10) + __srcBlock : systemWithHint;
 
-  // ---------- Web search ----------
+  // ---------- Web search (grounded: مصادر مفلترة + قواعد صارمة) ----------
   if (service === "search") {
-    const results = await webSearch(text, 6);
-    const ctx = results.length
-      ? results.map((r, i) => `[${i + 1}] ${r.title}\n${r.url}\n${r.snippet}`).join("\n\n")
-      : "(no web results)";
+    const live = await liveSearch(text, 6);
+
+    // ما لقيناش حتى مصدر عندو علاقة → نقولوها بصراحة بدل ما نخترعو
+    if (!live.results.length) {
+      const msg = isArabic(text)
+        ? "ما لقيتش مصادر موثوقة على هاد السؤال دابا.\nجرّب تصيغو بكلمات أوضح (مثلاً: «سعر البيتكوين بالدولار اليوم» ولا «شكون رئيس فرنسا في 2026»)، ولا عطيني اسم ولا تاريخ محدّد."
+        : "I couldn't find reliable sources for this question right now. Try rephrasing it with concrete terms, or give me a specific name or date.";
+      return { content: msg, meta: null };
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    const ctx = live.results
+      .map((r, i) => `[${i + 1}] ${r.title}${r.date ? ` (${r.date})` : ""}\n${r.url}\n${r.snippet}`)
+      .join("\n\n");
+
+    const guard = [
+      `تاريخ اليوم: ${today}.`,
+      live.confidence === "weak"
+        ? "تنبيه داخلي: المصادر المرفقة ضعيفة الملاءمة — صرّح بذلك للمستخدم و لا تعطي رقماً قاطعاً."
+        : "",
+      "قواعد صارمة: جاوب فقط من النتائج المرفقة أعلاه.",
+      "إذا ما كانش الجواب موجود صراحة فيها، قول «ما لقيتش معلومة موثوقة على هاد السؤال» و اكتفي بهاد الجملة.",
+      "ممنوع تخترع أرقام ولا أسعار ولا تواريخ ولا مصادر. كل رقم كتذكرو لازم يبان نصّه فنص المصدر و تنسبو للمصدر [n].",
+      "إذا كانت المصادر قديمة ولا متعارضة، قولها بصراحة مع التاريخ.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
     const msgs: ChatMsg[] = [
-      { role: "system", content: systemFinal },
+      { role: "system", content: systemFinal + "\n\n" + guard },
       ...history.slice(0, -1).slice(-4),
-      { role: "user", content: `${text}\n\nWeb results:\n${ctx}` },
+      { role: "user", content: `${text}\n\nنتائج البحث:\n${ctx}` },
     ];
-    const content = await callAI(msgs, { temperature: 0.2 });
-    return { content, meta: results.length ? { sources: results } : null };
+    const content = onDelta
+      ? await callAIStream(msgs, { temperature: 0.1 }, onDelta)
+      : await callAI(msgs, { temperature: 0.1 });
+    return { content, meta: { sources: live.results } };
   }
 
-  const content = await callAI([{ role: "system", content: systemFinal }, ...history], {
-    temperature: service === "code" || service === "translate" ? 0.1 : 0.2,
-  });
+  const genMsgs: ChatMsg[] = [{ role: "system", content: systemFinal }, ...history];
+  const genOpts = { temperature: service === "code" || service === "translate" ? 0.1 : 0.2 };
+  const content = onDelta ? await callAIStream(genMsgs, genOpts, onDelta) : await callAI(genMsgs, genOpts);
   return { content, meta: options.mode ? { mode: options.mode } : null };
 }
 
@@ -241,6 +270,59 @@ export async function POST(req: Request) {
   // content to the model for this turn without duplicating it in saved history.
   if (body.attachments?.length && history.length > 0 && history[history.length - 1].role === "user") {
     history[history.length - 1].content = promptText.slice(0, 30_000);
+  }
+
+  // ---------- بثّ تدريجي (SSE) ----------
+  if (body.stream) {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (event: string, data: unknown) => {
+          try {
+            controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          } catch {
+            /* العميل سدّ الاتصال */
+          }
+        };
+        send("meta", { conversationId, userMessageId: userRow.id, routed: service });
+        try {
+          const generated = await generate(user.id, service, promptText, options, history, locale, (d) =>
+            send("delta", { t: d }),
+          );
+          const finalMeta: MessageMeta | null = {
+            ...(generated.meta ?? {}),
+            ...(requested === "auto" ? { mode: service, auto: true } : {}),
+          };
+          const [assistantRow] = await db
+            .insert(messages)
+            .values({ conversationId, role: "assistant", content: generated.content, meta: finalMeta })
+            .returning();
+          await db
+            .update(conversations)
+            .set({ updatedAt: new Date() })
+            .where(eq(conversations.id, conversationId));
+          send("done", { assistantId: assistantRow.id, meta: finalMeta, content: generated.content, routed: service });
+        } catch (e) {
+          const code = e instanceof AIError ? e.code : "failed";
+          send("error", { errorCode: code });
+        } finally {
+          try {
+            controller.close();
+          } catch {
+            /* مسدود */
+          }
+        }
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      },
+    });
   }
 
   try {
