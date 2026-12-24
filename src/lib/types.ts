@@ -35,6 +35,8 @@ export type Msg = {
   retryText?: string;
   /** كيتكتب دابا (بثّ مباشر) */
   streaming?: boolean;
+  /** مرحلة البحث قبل ما يبدا النص */
+  searching?: boolean;
 };
 
 export type HistoryItem = { id: string; service: string; title: string };

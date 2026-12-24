@@ -405,6 +405,131 @@ async function tavily(q: string, ms = 4500): Promise<WebHit[]> {
   }
 }
 
+async function firecrawl(q: string, ms = 4500): Promise<WebHit[]> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const key = env("FIRECRAWL_API_KEY");
+    const r = await fetch("https://api.firecrawl.dev/v2/search", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        "content-type": "application/json",
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+      },
+      body: JSON.stringify({ query: q, limit: 5 }),
+    });
+    if (!r.ok) return [];
+    const d = (await r.json()) as {
+      data?: { web?: { url?: string; title?: string; description?: string }[] } | { url?: string; title?: string; description?: string }[];
+      web?: { url?: string; title?: string; description?: string }[];
+    };
+    const arr = Array.isArray(d.data) ? d.data : d.data?.web ?? d.web ?? [];
+    return arr
+      .filter((x) => x?.url)
+      .map((x) => ({
+        title: String(x.title ?? "").slice(0, 180),
+        url: String(x.url),
+        snippet: String(x.description ?? "").replace(/\s+/g, " ").slice(0, 320),
+        provider: "Firecrawl",
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function contextDev(q: string, ms = 4500): Promise<WebHit[]> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const key = env("CONTEXT_DEV_API_KEY");
+    const r = await fetch("https://api.context.dev/v1/search", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        "content-type": "application/json",
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+      },
+      body: JSON.stringify({ query: q, limit: 5 }),
+    });
+    if (!r.ok) return [];
+    const d = (await r.json()) as {
+      results?: { url?: string; title?: string; description?: string; snippet?: string; published_at?: string | null }[];
+    };
+    return (d.results ?? [])
+      .filter((x) => x?.url)
+      .map((x) => ({
+        title: String(x.title ?? "").slice(0, 180),
+        url: String(x.url),
+        snippet: String(x.description ?? x.snippet ?? "").replace(/\s+/g, " ").slice(0, 320),
+        provider: "ContextDev",
+        date: x.published_at ? String(x.published_at).slice(0, 10) : undefined,
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/** SearXNG (اختياري): كيخدم غير إذا حطّيت SEARX_URL فـ البيئة — بلا كوطا، بلا مفتاح */
+async function searx(q: string, ms = 4500): Promise<WebHit[]> {
+  const base = env("SEARX_URL");
+  if (!base) return [];
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const u = `${base.replace(/\/$/, "")}/search?q=${encodeURIComponent(q)}&format=json&safesearch=0`;
+    const r = await fetch(u, { signal: ctrl.signal, headers: { "user-agent": "NovaAI/1.0" } });
+    if (!r.ok) return [];
+    const d = (await r.json()) as {
+      results?: { title?: string; url?: string; content?: string; publishedDate?: string | null }[];
+    };
+    return (d.results ?? [])
+      .filter((x) => x?.url)
+      .slice(0, 8)
+      .map((x) => ({
+        title: String(x.title ?? "").slice(0, 180),
+        url: String(x.url),
+        snippet: String(x.content ?? "").replace(/\s+/g, " ").slice(0, 320),
+        provider: "SearXNG",
+        date: x.publishedDate ? String(x.publishedDate).slice(0, 10) : undefined,
+      }));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/**
+ * Jina Reader: كيقرا الصفحات اللي كيبلوكيوه لينا (Cloudflare، صفحات JS، CoinMarketCap...)
+ * بلا مفتاح: 20 طلب/دقيقة · بمفتاح JINA_API_KEY: 500 طلب/دقيقة
+ */
+async function jinaRead(url: string, ms = 7000, max = 1600): Promise<string> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const key = env("JINA_API_KEY");
+    const r = await fetch(`https://r.jina.ai/${url}`, {
+      signal: ctrl.signal,
+      headers: {
+        "x-return-format": "text",
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+      },
+    });
+    if (!r.ok) return "";
+    const txt = (await r.text()).replace(/\s+/g, " ").trim();
+    return txt.length > 80 ? txt.slice(0, max) : "";
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 /* ----------------------------- public API ----------------------------- */
 
 export function dedupe(hits: WebHit[]): WebHit[] {
@@ -429,6 +554,10 @@ export async function webSearch(rawQuery: string, budgetMs = 4500): Promise<WebH
 
   const tasks: Array<Promise<WebHit[]>> = [
     tavily(rawQuery, budgetMs),
+    // بلا مفتاح — كيخدمو غير بالـ IP (مجانيين، بلا تسجيل)
+    firecrawl(rawQuery, budgetMs),
+    contextDev(rawQuery, budgetMs),
+    searx(rawQuery, budgetMs),
     googleNews(rawQuery, budgetMs),
     wikipedia(rawQuery, budgetMs),
     ddgIA(rawQuery, Math.min(3000, budgetMs)),
@@ -448,8 +577,16 @@ export async function readPage(url: string, ms = 3000, max = 1200): Promise<stri
   const c = cacheGet(ck);
   if (c && c.length) return c[0].snippet;
   const html = await get(url, ms, undefined, true);
-  if (!html) return "";
+  if (!html) return jinaRead(url, 7000, max);
   const txt = htmlToText(html, max);
+  // النص قصير بزاف (صفحة JS ولا حاجز) → نجرّبو Jina Reader
+  if (txt.length < 240) {
+    const alt = await jinaRead(url, 7000, max);
+    if (alt.length > txt.length) {
+      cacheSet(ck, [{ title: url, url, snippet: alt, provider: "jina" }]);
+      return alt;
+    }
+  }
   if (txt.length > 80) cacheSet(ck, [{ title: url, url, snippet: txt, provider: "page" }]);
   return txt;
 }

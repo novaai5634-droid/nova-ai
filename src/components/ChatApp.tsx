@@ -330,13 +330,15 @@ function Workspace({
             if (ev === "meta") {
               const cid = payload.conversationId;
               if (typeof cid === "string") setConvId(cid);
+            } else if (ev === "searching") {
+              setMessages((prev) => prev.map((m) => (m.id === tempId ? { ...m, searching: true } : m)));
             } else if (ev === "delta") {
               const piece = payload.t;
               if (typeof piece === "string" && piece) {
                 acc += piece;
                 const snapshot = acc;
                 setMessages((prev) =>
-                  prev.map((m) => (m.id === tempId ? { ...m, content: snapshot } : m)),
+                  prev.map((m) => (m.id === tempId ? { ...m, content: snapshot, searching: false } : m)),
                 );
               }
             } else if (ev === "done") {

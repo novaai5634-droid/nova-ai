@@ -203,7 +203,13 @@ export function MessageRow({ m, onRetry }: { m: Msg; onRetry: (text: string) => 
           ) : (
             <>
               {m.content ? <Markdown>{m.content}</Markdown> : null}
-              {m.streaming ? (
+              {m.searching && !m.content ? (
+                <div className="flex items-center gap-2 text-sm opacity-70">
+                  <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                  <span>🔎 كنقلّب فـ المصادر…</span>
+                </div>
+              ) : null}
+              {m.streaming && !m.searching ? (
                 <span className="ml-0.5 inline-block h-4 w-[2px] animate-pulse rounded-full bg-current align-middle opacity-70" />
               ) : null}
               {m.meta?.image && <ImageCard url={m.meta.image.url} prompt={m.meta.image.prompt} />}

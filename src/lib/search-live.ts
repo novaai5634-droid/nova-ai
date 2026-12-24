@@ -57,7 +57,12 @@ const TRUSTED_HOSTS = [
   "theguardian.com",
   "investing.com",
   "coingecko.com",
+  "coinmarketcap.com",
   "binance.com",
+  "kucoin.com",
+  "tradingview.com",
+  "bitfinex.com",
+  "morningstar.com",
   "finance.yahoo.com",
   "worldbank.org",
   "who.int",
@@ -131,6 +136,12 @@ function relevance(
 
   // معلومة ثابتة (ماشي خبر) → الموسوعة عندها الأولوية
   if (!fresh && /(^|\.)wikipedia\.org$/.test(host)) score += 2;
+
+  // سؤال «حديث»: النتيجة اللي فيها رقم/سعر حقيقي كتنفع أكثر من مقال توقعات
+  if (fresh) {
+    if (/(\d[\d.,\s]{2,})\s*(دولار|ألف|الف|USD|\$|يورو|درهم)/i.test(hit.snippet)) score += 2;
+    if (/(توقعات|توقع|forecast|prediction|سنة 20(2[7-9]|3\d))/i.test(hit.title)) score -= 1.5;
+  }
 
   return score;
 }

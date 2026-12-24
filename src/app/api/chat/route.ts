@@ -291,6 +291,8 @@ export async function POST(req: Request) {
           }
         };
         send("meta", { conversationId, userMessageId: userRow.id, routed: service });
+        // 🔎 باش الواجهة تقول «كنقلّب فـ المصادر…» عوض ما تبقى شاعلة بلا خبر
+        if (service === "search") send("searching", { q: text.slice(0, 120) });
         try {
           const generated = await generate(user.id, service, promptText, options, history, locale, (d) =>
             send("delta", { t: d }),
