@@ -136,7 +136,13 @@ async function generate(
 
   // ---------- Web search (grounded: مصادر مفلترة + قواعد صارمة) ----------
   if (service === "search") {
-    const live = await liveSearch(text, 6);
+    // ⏱️ سقف 9 ثواني على البحث كامل — باش ما يبقاش المستعمل كيتسنى
+    const live = await Promise.race([
+      liveSearch(text, 6),
+      new Promise<{ results: never[]; confidence: "none"; raw: number }>((resolve) =>
+        setTimeout(() => resolve({ results: [], confidence: "none", raw: 0 }), 9000),
+      ),
+    ]).catch(() => ({ results: [], confidence: "none" as const, raw: 0 }));
 
     // ما لقيناش حتى مصدر عندو علاقة → نقولوها بصراحة بدل ما نخترعو
     if (!live.results.length) {

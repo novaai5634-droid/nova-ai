@@ -146,6 +146,13 @@ function relevance(
   return score;
 }
 
+/** شحال من كلمة مهمة من السؤال كاينة فـ النتيجة (0..1) */
+function coverage(hit: { title: string; url: string; snippet: string }, toks: string[]): number {
+  if (!toks.length) return 1;
+  const hay = norm(hit.title) + " " + norm(hit.snippet);
+  return toks.filter((w) => hay.includes(w)).length / toks.length;
+}
+
 /** معلومة موسوعية سريعة: كتصلح للمعلومات الثابتة (عاصمة، تعريف، تاريخ...) */
 async function wikiFacts(q: string, limit = 3): Promise<LiveResult[]> {
   const out: LiveResult[] = [];
@@ -176,6 +183,15 @@ async function wikiFacts(q: string, limit = 3): Promise<LiveResult[]> {
  * بحث ويب مسؤول. كيرجّع غير النتائج اللي عندها علاقة حقيقية بالسؤال.
  */
 export async function liveSearch(query: string, limit = 6): Promise<LiveSearch> {
+  // 🛡️ حزام أمان: هاد الدالة عمرها ما ترمي استثناء — إلا طاح شي حاجة، كنرجّعو "none"
+  try {
+    return await liveSearchInner(query, limit);
+  } catch {
+    return { results: [], confidence: "none", raw: 0 };
+  }
+}
+
+async function liveSearchInner(query: string, limit = 6): Promise<LiveSearch> {
   const toks = tokens(query);
   const fresh = FRESH_RE.test(query);
 
@@ -185,7 +201,7 @@ export async function liveSearch(query: string, limit = 6): Promise<LiveSearch> 
   // معلومة ثابتة → نزيدو الموسوعة (multiSearch كتغلّب عليها الأخبار)
   const cleanForWiki = toks.join(" ");
   const [web, wiki] = await Promise.all([
-    multiSearch(q, 4500).catch(() => []),
+    multiSearch(q, 4000).catch(() => []),
     fresh || cleanForWiki.length < 3 ? Promise.resolve([]) : wikiFacts(cleanForWiki, 3).catch(() => []),
   ]);
   const seen = new Set<string>();
@@ -212,17 +228,21 @@ export async function liveSearch(query: string, limit = 6): Promise<LiveSearch> 
   // أسئلة السعر/الأخبار: نقراو أول مصدرين باش نجيبو نص فيه الأرقام الحديثة
   if (fresh) {
     const top = scored.slice(0, 2);
-    const pages = await Promise.all(
+    // ⏱️ سقف زمني: البحث ما يعلّقش الجواب — 2.5 ثانية و خلاص
+    const pages: string[] = await Promise.race([
+      Promise.all(
       top.map(async (x) => {
         // صفحات Google News هي redirects — readPage كترجّع والو مفيد
         if (hostOf(x.h.url).endsWith("news.google.com")) return "";
         try {
-          return await readPage(x.h.url, 3500, 1400);
+          return await readPage(x.h.url, 2500, 1400);
         } catch {
           return "";
         }
       }),
-    );
+      ),
+      new Promise<string[]>((resolve) => setTimeout(() => resolve(["", ""]), 2500)),
+    ]);
     pages.forEach((txt, i) => {
       if (txt && txt.length > 200) scored[i].h = { ...scored[i].h, snippet: txt.slice(0, 900) };
     });
@@ -240,7 +260,14 @@ export async function liveSearch(query: string, limit = 6): Promise<LiveSearch> 
   const need = fresh ? 6 : 4;
   const hasNews = scored.some((x) => hostOf(x.h.url).endsWith("news.google.com"));
   // سؤال حديث بلا حتى مصدر خبري = ثقة ضعيفة (باش النموذج يصرّح و ما يخترعش)
-  const good = best >= need && scored.length >= 2 && (!fresh || hasNews);
+  // 🔒 حماية من السؤال اللي ما عندو معنى: خاص أفضل نتيجة تغطي نص كلمات السؤال
+  const bestCov = coverage(scored[0].h, toks);
+  // 🔒 و خاص النتيجة تكون «حقيقية»: نطاق معروف، ولا عنوان محترم + نص كافي
+  const topHost = hostOf(scored[0].h.url);
+  const topTrusted = TRUSTED_HOSTS.some((h) => topHost.endsWith(h));
+  const titleWords = (scored[0].h.title || "").trim().split(/\s+/).filter(Boolean).length;
+  const solid = topTrusted || (titleWords >= 2 && (scored[0].h.snippet || "").length >= 80);
+  const good = best >= need && bestCov >= 0.5 && solid && scored.length >= 2 && (!fresh || hasNews || topTrusted);
   const confidence: LiveConfidence = good ? "good" : "weak";
 
   return { results, confidence, raw };

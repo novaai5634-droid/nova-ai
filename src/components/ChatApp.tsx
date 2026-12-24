@@ -349,7 +349,7 @@ function Workspace({
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === tempId
-                    ? { ...m, id: finalId, content: finalContent, meta: doneMeta, streaming: false }
+                    ? { ...m, id: finalId, content: finalContent, meta: doneMeta, streaming: false, searching: false }
                     : m,
                 ),
               );
@@ -368,8 +368,20 @@ function Workspace({
             ),
           );
         } else if (!finished) {
+          // الاتصال تقطع قبل done: إلا كان شي نص كنخليوه، إلا لا كنبدلوه برسالة خطأ
           setMessages((prev) =>
-            prev.map((m) => (m.id === tempId ? { ...m, streaming: false } : m)),
+            prev.map((m) => {
+              if (m.id !== tempId) return m;
+              if (m.content.trim()) return { ...m, streaming: false, searching: false };
+              return {
+                ...m,
+                content: t(errorKey("failed")),
+                error: true,
+                streaming: false,
+                searching: false,
+                retryText: text,
+              };
+            }),
           );
         }
         return;
