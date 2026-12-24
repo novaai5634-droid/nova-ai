@@ -127,7 +127,7 @@ export default function ImageEditTool() {
       } catch {
         /* كنعاودو فـ الدورة الجاية */
       }
-    }, provider === "modelscope" ? 4000 : 8000);
+    }, provider === "horde" ? 8000 : 4000);
   }, []);
 
   const run = useCallback(async () => {
@@ -277,7 +277,7 @@ export default function ImageEditTool() {
                   {queuePos !== null ? `المكان فـ الطابور: ${queuePos}` : "كنسناو…"}
                 </p>
                 <p className="mt-1 text-[11px] text-slate-400">
-                  {queueProvider === "modelscope"
+                  {queueProvider === "modelscope" || queueProvider === "freeai"
                     ? "غادي تاخد 20–60 ثانية تقريباً. خلي الصفحة مفتوحة."
                     : eta !== null
                       ? `الوقت المتوقع: ~${Math.max(1, Math.round(eta / 60))} دقيقة`

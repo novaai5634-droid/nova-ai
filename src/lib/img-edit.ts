@@ -390,11 +390,6 @@ export async function editImage(imageDataUrl: string, prompt: string): Promise<E
     errors.push(g.reason);
   }
 
-  // 3) Free.ai — حصة مجانية يومية أكبر (بلا كارت)
-  const fa = await editWithFreeAI(parsed, cleanPrompt);
-  if (fa.ok) return fa;
-  errors.push(fa.reason);
-
   // 4) Pollinations (kontext) — إلا كان المفتاح موجود
   const pl = await editWithPollinations(parsed, cleanPrompt);
   if (pl.ok) return pl;
@@ -466,8 +461,16 @@ async function editWithFreeAI(
     const text = await r.text();
     if (!r.ok) return { ok: false, reason: `freeai: HTTP ${r.status} ${text.slice(0, 140)}` };
     const dataUrl = await jsonImageToDataUrl(text);
-    if (!dataUrl) return { ok: false, reason: `freeai: no image ${text.slice(0, 100)}` };
-    return { ok: true, dataUrl, model: "free.ai/qwen-image-edit" };
+    if (dataUrl) return { ok: true, dataUrl, model: "free.ai/qwen-image-edit" };
+    // رد async: {queued:true, job_id:"…"} ⇒ كيتكمل عبر /api/edit-image/job
+    try {
+      const j = JSON.parse(text) as { job_id?: string; id?: string; queued?: boolean };
+      const id = j.job_id || j.id;
+      if (id) return { ok: false, reason: `freeai_async:${id}` };
+    } catch {
+      /* ماشي JSON */
+    }
+    return { ok: false, reason: `freeai: no image ${text.slice(0, 120)}` };
   } catch (e) {
     return { ok: false, reason: `freeai: ${e instanceof Error ? e.message : "network"}` };
   }
@@ -530,6 +533,79 @@ export async function editWithProvider(
     return editWithFlux(imageDataUrl, parsed, cleanPrompt, creds[0].accountId, creds[0].token);
   }
   return { ok: false, reason: `unknown provider: ${which}` };
+}
+
+/** Free.ai — إرسال مهمة (async) ⇒ jobId */
+export async function submitFreeAIEdit(
+  imageDataUrl: string,
+  prompt: string,
+): Promise<{ ok: true; id: string } | { ok: false; reason: string }> {
+  const key = pickEnv(FREEAI_KEYS);
+  if (!key.value) return { ok: false, reason: "freeai: not_configured" };
+  const parsed = parseDataUrl(imageDataUrl);
+  if (!parsed) return { ok: false, reason: "freeai: bad_image" };
+  const ext = parsed.mime.includes("png") ? "png" : parsed.mime.includes("webp") ? "webp" : "jpg";
+  const fd = new FormData();
+  fd.append("image", new Blob([parsed.buffer], { type: parsed.mime }), `input.${ext}`);
+  fd.append("prompt", prompt.slice(0, 500));
+  try {
+    const r = await fetch("https://api.free.ai/v1/image/edit/", {
+      method: "POST",
+      headers: { authorization: `Bearer ${key.value}` },
+      body: fd,
+    });
+    const text = await r.text();
+    if (!r.ok) return { ok: false, reason: `freeai: HTTP ${r.status} ${text.slice(0, 160)}` };
+    const d = await jsonImageToDataUrl(text);
+    if (d) return { ok: true, id: `direct:${d}` };
+    const j = JSON.parse(text) as { job_id?: string; id?: string };
+    const id = j.job_id || j.id;
+    if (!id) return { ok: false, reason: `freeai: no job ${text.slice(0, 120)}` };
+    return { ok: true, id };
+  } catch (e) {
+    return { ok: false, reason: `freeai: ${e instanceof Error ? e.message : "network"}` };
+  }
+}
+
+/** Free.ai — سؤال على المهمة (كنجربو 3 مسارات ممكنة) */
+export async function checkFreeAIJob(id: string): Promise<{
+  state: "queued" | "done" | "failed";
+  image?: string;
+  detail?: string;
+}> {
+  const key = pickEnv(FREEAI_KEYS);
+  if (!key.value) return { state: "failed", detail: "not_configured" };
+  if (id.startsWith("direct:")) return { state: "done", image: id.slice(7) };
+  if (!/^[A-Za-z0-9-]{6,64}$/.test(id)) return { state: "failed", detail: "bad id" };
+
+  const urls = [
+    `https://api.free.ai/api/v1/jobs/${id}`,
+    `https://free.ai/api/v1/jobs/${id}`,
+    `https://api.free.ai/v1/jobs/${id}`,
+  ];
+
+  for (const url of urls) {
+    try {
+      const r = await fetch(url, { headers: { authorization: `Bearer ${key.value}` } });
+      if (r.status === 404) continue;
+      const text = await r.text();
+      if (!r.ok) continue;
+      const d = await jsonImageToDataUrl(text);
+      if (d) return { state: "done", image: d };
+      let st = "";
+      try {
+        const j = JSON.parse(text) as { status?: string; state?: string; error?: string };
+        st = (j.status || j.state || "").toLowerCase();
+        if (st.includes("fail") || st.includes("error")) return { state: "failed", detail: j.error ?? st };
+      } catch {
+        /* ignore */
+      }
+      return { state: "queued", detail: st || "running" };
+    } catch {
+      continue;
+    }
+  }
+  return { state: "queued", detail: "unknown" };
 }
 
 /** كيكشف نوع الصورة من أول بايتات (Cloudflare كيرجّع JPEG و كيقول PNG) */
