@@ -6,6 +6,7 @@ import { useApp } from "./AppProvider";
 import { AuthScreen } from "./AuthScreen";
 import { Composer } from "./Composer";
 import { Home } from "./Home";
+import ImageEditTool from "./ImageEditTool";
 import { LogoMark } from "./Logo";
 import { MessageRow } from "./MessageRow";
 import { Sidebar } from "./Sidebar";
@@ -117,6 +118,21 @@ export default function ChatApp({ initialService = AUTO }: { initialService?: st
   }
 
   if (me === null) return <AuthScreen onAuth={setMe} />;
+
+  // 🖼️ أداة تعديل الصور = شاشة مستقلة (ماشي شات)
+  if (initialService === "edit") {
+    return (
+      <div className="bg-aurora min-h-dvh">
+        <div className="mx-auto flex w-full max-w-5xl items-center justify-between px-4 pt-3">
+          <a href="/" className="inline-flex items-center gap-2 text-xs font-bold text-slate-500 hover:text-violet-600 dark:text-slate-400">
+            ← Nova AI
+          </a>
+          <span className="text-[11px] font-bold uppercase tracking-widest text-violet-500">IMAGE STUDIO</span>
+        </div>
+        <ImageEditTool />
+      </div>
+    );
+  }
 
   return <Workspace key={initialService} me={me} initialService={initialService} onSignedOut={() => setMe(null)} />;
 }

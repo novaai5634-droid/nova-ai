@@ -1,16 +1,25 @@
 import { NextResponse } from "next/server";
 import { getCurrentUser } from "@/lib/auth";
-import { editConfigStatus, editImage, isEditConfigured, MODELS } from "@/lib/img-edit";
+import { editConfigStatus, editImage, editWithProvider, isEditConfigured, MODELS, providersStatus, parseDataUrl } from "@/lib/img-edit";
+import { hordeEnabled, hordeRegistered, hordeUser, submitHordeEdit } from "@/lib/horde";
+import { modelscopeEnabled, submitModelscopeEdit, modelscopeModel } from "@/lib/modelscope";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-type Body = { image?: string; prompt?: string };
+type Body = { image?: string; prompt?: string; provider?: string };
 
-export async function GET() {
+export async function GET(req: Request) {
   // تشخيص: سميّات المتغيرات + النطاقات (بلا حتى قيمة سرية)
   const status = editConfigStatus();
-  return NextResponse.json({ ...status, model: MODELS.flux });
+  const wantHorde = new URL(req.url).searchParams.get("horde");
+  const hordeInfo = await (wantHorde ? hordeUser() : Promise.resolve(null));
+  return NextResponse.json({
+    ...status,
+    model: MODELS.flux,
+    providers: { ...providersStatus(), modelscope: modelscopeEnabled() },
+    modelscopeModel: modelscopeEnabled() ? modelscopeModel() : null,
+  });
 }
 
 export async function POST(req: Request) {
@@ -33,16 +42,55 @@ export async function POST(req: Request) {
   if (!image.startsWith("data:image/")) return NextResponse.json({ errorCode: "bad_image" }, { status: 400 });
   if (!prompt) return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
 
-  const out = await editImage(image, prompt);
+  // 🕓 اختيار المستعمل: الطابور المجاني بلا حد مباشرة
+  if (body.provider === "horde") {
+    if (!hordeEnabled()) return NextResponse.json({ errorCode: "disabled" }, { status: 503 });
+    const parsed = parseDataUrl(image);
+    if (!parsed) return NextResponse.json({ errorCode: "bad_image" }, { status: 400 });
+    const job = await submitHordeEdit(Buffer.from(parsed.bytes).toString("base64"), prompt);
+    if (!job.ok) return NextResponse.json({ errorCode: "failed", detail: job.reason.slice(0, 200) }, { status: 400 });
+    return NextResponse.json({ queued: true, jobId: job.id, provider: "horde" }, { status: 202 });
+  }
+
+  // تشخيص: إلا طلب مزوّد معيّن بالضبط، ما كنديروش الاحتياطي
+  const out = body.provider
+    ? await editWithProvider(body.provider, image, prompt)
+    : await editImage(image, prompt);
   if (!out.ok) {
     const r = out.reason || "";
+    if (r === "too_large" || r === "bad_image") {
+      return NextResponse.json({ errorCode: r, detail: r }, { status: 400 });
+    }
+
+    // 🥇 ModelScope (Qwen-Image-Edit) — أكبر حصة مجانية (~250/يوم): async
+    if (modelscopeEnabled()) {
+      const ms = await submitModelscopeEdit(image, prompt);
+      if (ms.ok) {
+        return NextResponse.json(
+          { queued: true, jobId: ms.id, provider: "modelscope", detail: r.slice(0, 200) },
+          { status: 202 },
+        );
+      }
+    }
+
+    // آخر حل: الطابور المجاني (AI Horde) — بلا حد و لكن بطيء
+    if (hordeEnabled()) {
+      const parsed = parseDataUrl(image);
+      if (parsed) {
+        const b64 = Buffer.from(parsed.bytes).toString("base64");
+        const job = await submitHordeEdit(b64, prompt);
+        if (job.ok) {
+          return NextResponse.json(
+            { queued: true, jobId: job.id, provider: "horde", detail: r.slice(0, 200) },
+            { status: 202 },
+          );
+        }
+      }
+    }
+
     const quota = /429|quota|neurons|4006|3040|limit/i.test(r);
-    const code =
-      r === "too_large" ? "too_large" : r === "bad_image" ? "bad_image" : quota ? "quota" : "failed";
-    return NextResponse.json(
-      { errorCode: code, detail: r.slice(0, 200) },
-      { status: quota ? 503 : 400 },
-    );
+    const code = quota ? "quota" : "failed";
+    return NextResponse.json({ errorCode: code, detail: r.slice(0, 200) }, { status: quota ? 503 : 400 });
   }
   return NextResponse.json({ image: out.dataUrl, model: out.model, neurons: out.neurons ?? null });
 }

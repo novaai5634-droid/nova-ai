@@ -12,6 +12,11 @@
  * و نوقف على أول واحد كيخدم — بلا ما نطيحو.
  */
 
+import { editWithGemini, geminiEnabled } from "./gemini-image";
+
+const FREEAI_KEYS = ["FREEAI_API_KEY", "FREE_AI_KEY", "FREEAI_TOKEN", "FREEAI_KEY"];
+const POLLI_KEYS = ["POLLINATIONS_TOKEN", "POLLINATIONS_API_KEY", "POLLINATIONS_KEY"];
+
 const MODEL = "@cf/black-forest-labs/flux-2-klein-9b"; // ~1363 neuron/تعديل ⇒ ~7/يوم لكل حساب
 
 /**
@@ -195,7 +200,11 @@ export function editConfigStatus(): {
 }
 
 export function isEditConfigured(): boolean {
-  return editConfigStatus().configured;
+  if (editConfigStatus().configured) return true;
+  if (geminiEnabled()) return true;
+  if (pickEnv(FREEAI_KEYS).value) return true;
+  if (pickEnv(POLLI_KEYS).value) return true;
+  return false;
 }
 
 /** كيقسّم data URL لـ mime + bytes */
@@ -355,7 +364,7 @@ async function editWithFlux(
  */
 export async function editImage(imageDataUrl: string, prompt: string): Promise<EditResult> {
   const creds = discoverCloudflareAll();
-  if (!creds.length) return { ok: false, reason: "not_configured" };
+  if (!isEditConfigured()) return { ok: false, reason: "not_configured" };
 
   const parsed = parseDataUrl(imageDataUrl);
   if (!parsed) return { ok: false, reason: "bad_image" };
@@ -363,17 +372,164 @@ export async function editImage(imageDataUrl: string, prompt: string): Promise<E
 
   const cleanPrompt = (prompt || "").replace(/\s+/g, " ").trim().slice(0, 500) || "improve this photo";
 
-  // كنجرّبو كل حساب Cloudflare متوفر — إلا كمُلات حصة واحد، كندوزو لللي موراه
   const errors: string[] = [];
+
+  // 1) Cloudflare — أحسن جودة، حصة صغيرة (~7/يوم لكل حساب)
   for (const c of creds) {
     const out = await editWithFlux(imageDataUrl, parsed, cleanPrompt, c.accountId, c.token);
     if (out.ok) return out;
     errors.push(out.reason);
-    const quota = /429|quota|neurons|4006|3040|limit|account limited/i.test(out.reason || "");
-    if (!quota) break; // خطأ فـ الصورة/التعليمة — ما كاين فايدة ندورو
+    const fatal = /bad_image|too_large|not_configured/i.test(out.reason || "");
+    if (fatal) return { ok: false, reason: out.reason };
   }
 
-  return { ok: false, reason: errors.join(" | ").slice(0, 320) };
+  // 2) Google Gemini image — إلا كان الـ free tier مفعّل ⇒ حصة كبيرة و سريع
+  if (geminiEnabled()) {
+    const g = await editWithGemini(imageDataUrl, cleanPrompt);
+    if (g.ok) return g;
+    errors.push(g.reason);
+  }
+
+  // 3) Free.ai — حصة مجانية يومية أكبر (بلا كارت)
+  const fa = await editWithFreeAI(parsed, cleanPrompt);
+  if (fa.ok) return fa;
+  errors.push(fa.reason);
+
+  // 4) Pollinations (kontext) — إلا كان المفتاح موجود
+  const pl = await editWithPollinations(parsed, cleanPrompt);
+  if (pl.ok) return pl;
+  errors.push(pl.reason);
+
+  return { ok: false, reason: errors.join(" | ").slice(0, 400) };
+}
+
+/* ================= مزوّدين احتياطيين (مجانيين) ================= */
+
+
+/** كيحوّل رد فيه url ولا b64_json لـ data URL */
+async function jsonImageToDataUrl(raw: string): Promise<string | null> {
+  let j: unknown = null;
+  try {
+    j = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const pick = (o: unknown): string => {
+    if (!o || typeof o !== "object") return "";
+    const r = o as Record<string, unknown>;
+    if (typeof r.b64_json === "string") return `data:image/png;base64,${r.b64_json}`;
+    if (typeof r.image === "string") return r.image;
+    if (typeof r.url === "string") return r.url;
+    if (typeof r.image_url === "string") return r.image_url;
+    if (Array.isArray(r.data)) {
+      for (const it of r.data) {
+        const v = pick(it);
+        if (v) return v;
+      }
+    }
+    if (r.result) return pick(r.result);
+    if (r.output) return pick(r.output);
+    return "";
+  };
+  const val = pick(j);
+  if (!val) return null;
+  if (val.startsWith("data:image/")) return normDataUrl(val);
+  if (/^https?:\/\//i.test(val)) {
+    try {
+      const r = await fetch(val);
+      if (!r.ok) return null;
+      return await binaryToDataUrl(r);
+    } catch {
+      return null;
+    }
+  }
+  return `data:${sniffMime(val)};base64,${val}`;
+}
+
+/** Free.ai — OpenAI-compatible، حصة مجانية يومية (بلا كارت) */
+async function editWithFreeAI(
+  parsed: { mime: string; bytes: Uint8Array; buffer: ArrayBuffer },
+  cleanPrompt: string,
+): Promise<EditResult> {
+  const key = pickEnv(FREEAI_KEYS);
+  if (!key.value) return { ok: false, reason: "freeai: not_configured" };
+  const ext = parsed.mime.includes("png") ? "png" : parsed.mime.includes("webp") ? "webp" : "jpg";
+  const fd = new FormData();
+  fd.append("image", new Blob([parsed.buffer], { type: parsed.mime }), `input.${ext}`);
+  fd.append("prompt", cleanPrompt);
+  try {
+    const r = await fetch("https://api.free.ai/v1/image/edit/", {
+      method: "POST",
+      headers: { authorization: `Bearer ${key.value}` },
+      body: fd,
+    });
+    const text = await r.text();
+    if (!r.ok) return { ok: false, reason: `freeai: HTTP ${r.status} ${text.slice(0, 140)}` };
+    const dataUrl = await jsonImageToDataUrl(text);
+    if (!dataUrl) return { ok: false, reason: `freeai: no image ${text.slice(0, 100)}` };
+    return { ok: true, dataUrl, model: "free.ai/qwen-image-edit" };
+  } catch (e) {
+    return { ok: false, reason: `freeai: ${e instanceof Error ? e.message : "network"}` };
+  }
+}
+
+/** Pollinations — kontext عبر /v1/images/edits (كيحتاج مفتاح) */
+async function editWithPollinations(
+  parsed: { mime: string; bytes: Uint8Array; buffer: ArrayBuffer },
+  cleanPrompt: string,
+): Promise<EditResult> {
+  const key = pickEnv(POLLI_KEYS);
+  if (!key.value) return { ok: false, reason: "pollinations: not_configured" };
+  const ext = parsed.mime.includes("png") ? "png" : parsed.mime.includes("webp") ? "webp" : "jpg";
+  const fd = new FormData();
+  fd.append("image", new Blob([parsed.buffer], { type: parsed.mime }), `input.${ext}`);
+  fd.append("prompt", cleanPrompt);
+  fd.append("model", process.env.POLLINATIONS_EDIT_MODEL || "black-forest-labs/flux.1-kontext-pro");
+  fd.append("size", "1024x1024");
+  try {
+    const r = await fetch("https://gen.pollinations.ai/v1/images/edits", {
+      method: "POST",
+      headers: { authorization: `Bearer ${key.value}` },
+      body: fd,
+    });
+    const text = await r.text();
+    if (!r.ok) return { ok: false, reason: `pollinations: HTTP ${r.status} ${text.slice(0, 140)}` };
+    const dataUrl = await jsonImageToDataUrl(text);
+    if (!dataUrl) return { ok: false, reason: `pollinations: no image ${text.slice(0, 100)}` };
+    return { ok: true, dataUrl, model: "pollinations/kontext" };
+  } catch (e) {
+    return { ok: false, reason: `pollinations: ${e instanceof Error ? e.message : "network"}` };
+  }
+}
+
+export function providersStatus() {
+  return {
+    cloudflare: discoverCloudflareAll().length > 0,
+    freeai: Boolean(pickEnv(FREEAI_KEYS).value),
+    pollinations: Boolean(pickEnv(POLLI_KEYS).value),
+  };
+}
+
+/** تشخيص: كيجرّب مزوّد واحد بالضبط (gemini | freeai | pollinations | cloudflare) */
+export async function editWithProvider(
+  name: string,
+  imageDataUrl: string,
+  prompt: string,
+): Promise<EditResult> {
+  const parsed = parseDataUrl(imageDataUrl);
+  if (!parsed) return { ok: false, reason: "bad_image" };
+  const cleanPrompt = (prompt || "").replace(/\s+/g, " ").trim().slice(0, 500) || "improve this photo";
+  const which = (name || "").toLowerCase();
+
+  if (which === "gemini") return editWithGemini(imageDataUrl, cleanPrompt);
+  if (which === "freeai") return editWithFreeAI(parsed, cleanPrompt);
+  if (which === "pollinations") return editWithPollinations(parsed, cleanPrompt);
+  if (which === "cloudflare") {
+    const creds = discoverCloudflareAll();
+    if (!creds.length) return { ok: false, reason: "cloudflare: not_configured" };
+    return editWithFlux(imageDataUrl, parsed, cleanPrompt, creds[0].accountId, creds[0].token);
+  }
+  return { ok: false, reason: `unknown provider: ${which}` };
 }
 
 /** كيكشف نوع الصورة من أول بايتات (Cloudflare كيرجّع JPEG و كيقول PNG) */

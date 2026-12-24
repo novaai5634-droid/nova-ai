@@ -29,6 +29,13 @@ export const SERVICES: Service[] = [
     core: true,
   },
   {
+    id: "edit",
+    icon: "🖼️",
+    gradient: "from-pink-500/15 to-rose-500/15 text-pink-400 border-pink-500/20",
+    badge: "bg-pink-500/10 text-pink-400 border-pink-500/20",
+    core: true,
+  },
+  {
     id: "search",
     icon: "🔍",
     gradient: "from-sky-500/15 to-cyan-500/15 text-sky-400 border-sky-500/20",
