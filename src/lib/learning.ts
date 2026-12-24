@@ -9,6 +9,12 @@ const lastCacheSync = new Map<string, number>();
 
 /* ---------------- إعدادات الذاكرة (بلا جدول جديد) ---------------- */
 const settingCache = new Map<string, { on: boolean; at: number }>();
+// حقائق خايبة (بقايا ضمائر/كلمات) ما كنخدّموهاش فـ الـ prompt
+const JUNK_FACT = /:\s*(ها|هي|هو|هم|هما|فيه|فيها|فينا|في|من|على|the|it|this|that|a|an|me|my)\s*$/i;
+export function isUsefulFact(fact: string): boolean {
+  const f = (fact || "").trim();
+  return f.length >= 8 && !JUNK_FACT.test(f);
+}
 const MEMORY_OFF = "memory=off";
 
 export async function isMemoryEnabled(userId: string): Promise<boolean> {
@@ -136,7 +142,9 @@ export async function getLearningsContext(userId: string, query: string): Promis
     }
   }
 
-  const userFacts = (memoryCache.get(userId) ?? []).filter((f) => f.fact !== MEMORY_OFF);
+  const userFacts = (memoryCache.get(userId) ?? []).filter(
+    (f) => f.fact !== MEMORY_OFF && isUsefulFact(f.fact),
+  );
   if (userFacts.length === 0) return "";
 
   // 1) الحقائق الثابتة (اسم، مدينة، مهنة، لغة) — دايماً، ماشي غير ملي تطابق السؤال

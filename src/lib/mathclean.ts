@@ -92,8 +92,10 @@ function cleanSegment(seg: string): string {
   s = s.replace(/\\\\/g, "\n");
   s = s.replace(/\\([{}_%&#])/g, "$1");
 
-  // تنظيف المسافات الزايدة
+  // تنظيف المسافات و الأسطر الفارغة الزايدة
   s = s.replace(/[ \t]{2,}/g, " ");
+  s = s.replace(/[ \t]+\n/g, "\n");
+  s = s.replace(/\n{3,}/g, "\n\n");
   return s;
 }
 

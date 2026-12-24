@@ -3,7 +3,7 @@ import { and, desc, eq, ne } from "drizzle-orm";
 import { db } from "@/db";
 import { aiLearnings } from "@/db/schema";
 import { getCurrentUser } from "@/lib/auth";
-import { clearLearningCache, isMemoryEnabled, setMemoryEnabled } from "@/lib/learning";
+import { clearLearningCache, isMemoryEnabled, isUsefulFact, setMemoryEnabled } from "@/lib/learning";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +18,7 @@ export async function GET() {
       .orderBy(desc(aiLearnings.createdAt))
       .limit(50);
     const enabled = await isMemoryEnabled(user.id);
-    return NextResponse.json({ learnings: rows, enabled });
+    return NextResponse.json({ learnings: rows.filter((r) => isUsefulFact(r.fact)), enabled });
   } catch {
     // The learning migration may not have been run yet.
     return NextResponse.json({ learnings: [], migrationRequired: true });
