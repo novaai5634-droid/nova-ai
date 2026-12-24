@@ -77,6 +77,14 @@ export async function POST(req: Request) {
   const out = body.provider
     ? await editWithProvider(body.provider, image, prompt)
     : await editImage(image, prompt);
+
+  // مزوّد async (modelscope) فـ وضع التشخيص ⇒ كنرجعو الـ jobId
+  if (!out.ok && out.reason.startsWith("modelscope_async:")) {
+    return NextResponse.json(
+      { queued: true, jobId: out.reason.slice("modelscope_async:".length), provider: "modelscope" },
+      { status: 202 },
+    );
+  }
   if (!out.ok) {
     const r = out.reason || "";
     if (r === "too_large" || r === "bad_image") {
@@ -102,7 +110,7 @@ export async function POST(req: Request) {
       const fa = await submitFreeAIEdit(image, prompt);
       if (fa.ok) {
         return NextResponse.json(
-          { queued: true, jobId: fa.id, provider: "freeai", detail: chainErrors.join(" | ").slice(0, 200) },
+          { queued: true, jobId: fa.id, provider: "freeai", detail: chainErrors.join(" | ").slice(0, 400) },
           { status: 202 },
         );
       }

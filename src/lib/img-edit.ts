@@ -13,6 +13,7 @@
  */
 
 import { editWithGemini, geminiEnabled } from "./gemini-image";
+import { submitModelscopeEdit } from "./modelscope";
 
 const FREEAI_KEYS = ["FREEAI_API_KEY", "FREE_AI_KEY", "FREEAI_TOKEN", "FREEAI_KEY"];
 const POLLI_KEYS = ["POLLINATIONS_TOKEN", "POLLINATIONS_API_KEY", "POLLINATIONS_KEY"];
@@ -527,6 +528,12 @@ export async function editWithProvider(
   if (which === "gemini") return editWithGemini(imageDataUrl, cleanPrompt);
   if (which === "freeai") return editWithFreeAI(parsed, cleanPrompt);
   if (which === "pollinations") return editWithPollinations(parsed, cleanPrompt);
+  if (which === "modelscope") {
+    const sub = await submitModelscopeEdit(imageDataUrl, cleanPrompt);
+    return sub.ok
+      ? { ok: false, reason: `modelscope_async:${sub.id}` }
+      : { ok: false, reason: sub.reason };
+  }
   if (which === "cloudflare") {
     const creds = discoverCloudflareAll();
     if (!creds.length) return { ok: false, reason: "cloudflare: not_configured" };
