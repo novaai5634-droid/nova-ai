@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getCurrentUser } from "@/lib/auth";
-import { editImage, isEditConfigured } from "@/lib/img-edit";
+import { editConfigStatus, editImage, isEditConfigured } from "@/lib/img-edit";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -8,7 +8,9 @@ export const maxDuration = 60;
 type Body = { image?: string; prompt?: string };
 
 export async function GET() {
-  return NextResponse.json({ configured: isEditConfigured() });
+  // تشخيص: سميّات المتغيرات + النطاقات (بلا حتى قيمة سرية)
+  const status = editConfigStatus();
+  return NextResponse.json({ ...status, model: "@cf/black-forest-labs/flux-2-klein-9b" });
 }
 
 export async function POST(req: Request) {

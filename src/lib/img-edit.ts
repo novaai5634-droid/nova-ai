@@ -16,8 +16,107 @@ const MODEL = "@cf/black-forest-labs/flux-2-klein-9b";
 
 export type EditResult = { ok: true; dataUrl: string; model: string } | { ok: false; reason: string };
 
+const ACCOUNT_KEYS = [
+  "CLOUDFLARE_ACCOUNT_ID",
+  "CF_ACCOUNT_ID",
+  "CLOUDFLARE_ACCOUNT",
+  "CF_ACCOUNT",
+  "WORKERS_AI_ACCOUNT_ID",
+];
+
+const TOKEN_KEYS = [
+  "CLOUDFLARE_API_TOKEN",
+  "CF_API_TOKEN",
+  "CLOUDFLARE_TOKEN",
+  "CLOUDFLARE_WORKERS_AI_API_TOKEN",
+  "WORKERS_AI_TOKEN",
+  "WORKERS_AI_API_KEY",
+  "CF_WORKERS_AI_TOKEN",
+];
+
+function pickEnv(keys: string[]): { key: string; value: string } {
+  for (const k of keys) {
+    const v = (process.env[k] ?? "").trim();
+    if (v) return { key: k, value: v };
+  }
+  return { key: "", value: "" };
+}
+
+/**
+ * كيقلّب فـ كل متغيرات البيئة على واحد فيه `api.cloudflare.com`
+ * (بحال AI_SLOT_4_URL = https://api.cloudflare.com/client/v4/accounts/<ACC>/ai/v1)
+ * و كيستخرج الـ Account ID من الـ path، و التوكن من الـ KEY ديال نفس الـ slot.
+ */
+export function discoverCloudflare(): {
+  accountId: string;
+  token: string;
+  source: string;
+  candidates: { key: string; host: string; accountId: string }[];
+} {
+  const candidates: { key: string; host: string; accountId: string }[] = [];
+  for (const [key, raw] of Object.entries(process.env)) {
+    const val = (raw ?? "").trim();
+    if (!val || !/^https?:\/\//i.test(val)) continue;
+    let host = "";
+    let acc = "";
+    try {
+      const u = new URL(val);
+      host = u.hostname.toLowerCase();
+      if (!host.endsWith("cloudflare.com") && !host.endsWith("workers.dev")) continue;
+      const m = /\/accounts\/([0-9a-f]{32})/i.exec(u.pathname);
+      if (m) acc = m[1];
+    } catch {
+      continue;
+    }
+    candidates.push({ key, host, accountId: acc });
+  }
+
+  // 1) أول مرشّح فيه Account ID فـ الـ URL + الـ KEY ديالو
+  for (const c of candidates) {
+    if (!c.accountId) continue;
+    const slot = /^(.+)_URL$/i.exec(c.key);
+    const keyNames = slot ? [`${slot[1]}_KEY`, `${slot[1]}_API_KEY`, `${slot[1]}_TOKEN`] : [];
+    for (const kn of keyNames) {
+      const token = (process.env[kn] ?? "").trim();
+      if (token) return { accountId: c.accountId, token, source: `${c.key} + ${kn}`, candidates };
+    }
+    // ولا التوكن بأي سمية معروفة
+    const t = pickEnv(TOKEN_KEYS);
+    if (t.value) return { accountId: c.accountId, token: t.value, source: `${c.key} + ${t.key}`, candidates };
+  }
+
+  // 2) ولا الأسماء العادية
+  const a = pickEnv(ACCOUNT_KEYS);
+  const t = pickEnv(TOKEN_KEYS);
+  if (a.value && t.value) {
+    return { accountId: a.value, token: t.value, source: `${a.key} + ${t.key}`, candidates };
+  }
+
+  return { accountId: "", token: "", source: "", candidates };
+}
+
+/** كيرجّع سمية المتغيرات اللي لقاها (بلا القيم) — للتشخيص */
+export function editConfigStatus(): {
+  configured: boolean;
+  accountKey: string;
+  tokenKey: string;
+  source: string;
+  candidates: { key: string; host: string; accountId: string }[];
+} {
+  const found = discoverCloudflare();
+  const plainAccount = pickEnv(ACCOUNT_KEYS);
+  const plainToken = pickEnv(TOKEN_KEYS);
+  return {
+    configured: Boolean(found.accountId && found.token),
+    accountKey: found.source.includes("+") ? found.source.split("+")[0].trim() : plainAccount.key,
+    tokenKey: found.source.includes("+") ? found.source.split("+")[1].trim() : plainToken.key,
+    source: found.source,
+    candidates: found.candidates.map((c) => ({ key: c.key, host: c.host, accountId: c.accountId ? "yes" : "" })),
+  };
+}
+
 export function isEditConfigured(): boolean {
-  return Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN);
+  return editConfigStatus().configured;
 }
 
 /** كيقسّم data URL لـ mime + bytes */
@@ -57,8 +156,9 @@ function pickImage(raw: unknown): string {
  * كيعدّل صورة: imageDataUrl (data:image/...;base64,...) + تعليمة.
  */
 export async function editImage(imageDataUrl: string, prompt: string): Promise<EditResult> {
-  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID ?? process.env.CF_ACCOUNT_ID ?? "";
-  const token = process.env.CLOUDFLARE_API_TOKEN ?? process.env.CF_API_TOKEN ?? "";
+  const discovered = discoverCloudflare();
+  const accountId = discovered.accountId;
+  const token = discovered.token;
   if (!accountId || !token) return { ok: false, reason: "not_configured" };
 
   const parsed = parseDataUrl(imageDataUrl);
