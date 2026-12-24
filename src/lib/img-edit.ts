@@ -285,41 +285,74 @@ async function editWithSdxl(
 ): Promise<EditResult> {
   const url = endpoint(accountId, MODEL_SDXL);
   const auth = { authorization: `Bearer ${token}` } as Record<string, string>;
-  const body = {
+  const common = {
     prompt: cleanPrompt,
     negative_prompt: "blurry, low quality, distorted face, extra limbs, watermark, text",
-    image_b64: Buffer.from(parsed.bytes).toString("base64"),
     num_steps: 20,
     strength: 0.85,
     guidance: 7.5,
   };
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { ...auth, "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const ct = (res.headers.get("content-type") || "").toLowerCase();
-    if (res.ok && ct.startsWith("image/")) {
-      const dataUrl = await binaryToDataUrl(res);
-      return { ok: true, dataUrl, model: MODEL_SDXL, neurons: readNeurons(res) };
-    }
-    const text = await res.text();
-    // شي مرات كيرجع JSON فيه base64
+  const b64 = Buffer.from(parsed.bytes).toString("base64");
+
+  const attempts: { name: string; run: () => Promise<Response> }[] = [
+    {
+      name: "json:image_b64",
+      run: () =>
+        fetch(url, {
+          method: "POST",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({ ...common, image_b64: b64 }),
+        }),
+    },
+    {
+      name: "json:image_array",
+      run: () =>
+        fetch(url, {
+          method: "POST",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({ ...common, image: Array.from(parsed.bytes) }),
+        }),
+    },
+    {
+      name: "multipart:image",
+      run: () => {
+        const fd = new FormData();
+        for (const [k, v] of Object.entries(common)) fd.append(k, String(v));
+        const ext = parsed.mime.includes("png") ? "png" : parsed.mime.includes("webp") ? "webp" : "jpg";
+        fd.append("image", new Blob([parsed.buffer], { type: parsed.mime }), `input.${ext}`);
+        return fetch(url, { method: "POST", headers: auth, body: fd });
+      },
+    },
+  ];
+
+  let lastError = "sdxl: failed";
+  for (const attempt of attempts) {
     try {
-      const j = JSON.parse(text) as CFResponse;
-      const img = pickImage(j?.result) || pickImage(j);
-      if (img) {
-        const dataUrl = img.startsWith("data:") ? img : `data:${sniffMime(img)};base64,${img}`;
-        return { ok: true, dataUrl: normDataUrl(dataUrl), model: MODEL_SDXL, neurons: readNeurons(res) };
+      const r = await attempt.run();
+      const ct = (r.headers.get("content-type") || "").toLowerCase();
+      if (r.ok && ct.startsWith("image/")) {
+        const dataUrl = await binaryToDataUrl(r);
+        return { ok: true, dataUrl, model: MODEL_SDXL, neurons: readNeurons(r) };
       }
-    } catch {
-      /* ماشي JSON */
+      const text = await r.text();
+      if (r.ok) {
+        try {
+          const j = JSON.parse(text) as CFResponse;
+          const img = pickImage(j?.result) || pickImage(j);
+          if (img) {
+            const dataUrl = img.startsWith("data:") ? img : `data:${sniffMime(img)};base64,${img}`;
+            return { ok: true, dataUrl: normDataUrl(dataUrl), model: MODEL_SDXL, neurons: readNeurons(r) };
+          }
+        } catch {
+          /* ماشي JSON */
+        }
+      }
+      lastError = `sdxl[${attempt.name}]: HTTP ${r.status} ${text.slice(0, 140)}`;
+    } catch (e) {
+      lastError = `sdxl[${attempt.name}]: ${e instanceof Error ? e.message : "network"}`;
     }
-    return { ok: false, reason: `sdxl: HTTP ${res.status} ${text.slice(0, 120)}` };
-  } catch (e) {
-    return { ok: false, reason: `sdxl: ${e instanceof Error ? e.message : "network"}` };
   }
+  return { ok: false, reason: lastError };
 }
 
 /**
@@ -352,6 +385,9 @@ export async function editImage(
       ? editWithSdxl(parsed, cleanPrompt, accountId, token)
       : editWithFlux(imageDataUrl, parsed, cleanPrompt, accountId, token);
 
+  // engine محدد بالضبط (sdxl/flux) = وضع تشخيص ⇒ كنرجعو الخطأ بلا احتياطي
+  if (engine === "flux" || engine === "sdxl") return run(engine);
+
   const firstOut = await run(first);
   if (firstOut.ok) return firstOut;
 
@@ -359,7 +395,7 @@ export async function editImage(
   const secondOut = await run(second);
   if (secondOut.ok) return secondOut;
 
-  return { ok: false, reason: firstOut.reason };
+  return { ok: false, reason: `${firstOut.reason} | ${secondOut.reason}` };
 }
 
 /** كيكشف نوع الصورة من أول بايتات (Cloudflare كيرجّع JPEG و كيقول PNG) */
