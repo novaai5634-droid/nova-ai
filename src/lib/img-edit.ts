@@ -12,11 +12,14 @@
  * و نوقف على أول واحد كيخدم — بلا ما نطيحو.
  */
 
-const MODEL = "@cf/black-forest-labs/flux-2-klein-9b"; // جودة عالية (~1545 neuron/تعديل)
-const MODEL_SDXL = "@cf/stabilityai/stable-diffusion-xl-base-1.0"; // img2img — كيدعم strength/steps
-export const MODELS = { flux: MODEL, sdxl: MODEL_SDXL };
+const MODEL = "@cf/black-forest-labs/flux-2-klein-9b"; // ~1363 neuron/تعديل ⇒ ~7/يوم لكل حساب
 
-export type EditEngine = "auto" | "flux" | "sdxl";
+/**
+ * SDXL base ما بقاش متوفر فـ Cloudflare (404 / unavailable) — حيّدناه
+ * و بقى غير flux. باش نزيدو الحصة: زيد حساب Cloudflare آخر فـ slot جديد
+ * (AI_SLOT_5_URL + AI_SLOT_5_KEY ...) و الكود كيدور عليه وحدو.
+ */
+export const MODELS = { flux: MODEL };
 
 export type EditResult =
   | { ok: true; dataUrl: string; model: string; neurons?: number }
@@ -102,7 +105,75 @@ export function discoverCloudflare(): {
 }
 
 /** كيرجّع سمية المتغيرات اللي لقاها (بلا القيم) — للتشخيص */
+export type CfCreds = { accountId: string; token: string; source: string };
+
+/** كيجمع كل حسابات Cloudflare المتوفرة (باش نبدلو إلا كمُلات الحصة ديال واحد) */
+export function discoverCloudflareAll(): CfCreds[] {
+  const out: CfCreds[] = [];
+  const seen = new Set<string>();
+  const push = (accountId: string, token: string, source: string) => {
+    if (!accountId || !token) return;
+    const k = `${accountId}:${token.slice(0, 8)}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push({ accountId, token, source });
+  };
+
+  // (أ) من الـ slots اللي فيها URL ديال cloudflare
+  for (const [key, raw] of Object.entries(process.env)) {
+    const val = (raw ?? "").trim();
+    if (!val || !/^https?:\/\//i.test(val)) continue;
+    let host = "";
+    let acc = "";
+    try {
+      const u = new URL(val);
+      host = u.hostname.toLowerCase();
+      if (!host.endsWith("cloudflare.com")) continue;
+      const m = /\/accounts\/([0-9a-f]{32})/i.exec(u.pathname);
+      if (m) acc = m[1];
+    } catch {
+      continue;
+    }
+    if (!acc) continue;
+    const slot = /^(.+)_URL$/i.exec(key);
+    const names = slot
+      ? [`${slot[1]}_KEY`, `${slot[1]}_API_KEY`, `${slot[1]}_TOKEN`]
+      : [];
+    let done = false;
+    for (const n of names) {
+      const t = (process.env[n] ?? "").trim();
+      if (t) {
+        push(acc, t, `${key} + ${n}`);
+        done = true;
+        break;
+      }
+    }
+    if (done) continue;
+    const t = pickEnv(TOKEN_KEYS);
+    if (t.value) push(acc, t.value, `${key} + ${t.key}`);
+  }
+
+  // (ب) الأسماء العادية
+  const a = pickEnv(ACCOUNT_KEYS);
+  const t = pickEnv(TOKEN_KEYS);
+  if (a.value && t.value) push(a.value, t.value, `${a.key} + ${t.key}`);
+
+  // (ج) حسابات زايدة: CF_ACCOUNT_ID_2 + CF_API_TOKEN_2 ... (رقم 2..9)
+  for (let i = 2; i <= 9; i++) {
+    const acc =
+      (process.env[`CLOUDFLARE_ACCOUNT_ID_${i}`] ?? "").trim() ||
+      (process.env[`CF_ACCOUNT_ID_${i}`] ?? "").trim();
+    const tok =
+      (process.env[`CLOUDFLARE_API_TOKEN_${i}`] ?? "").trim() ||
+      (process.env[`CF_API_TOKEN_${i}`] ?? "").trim();
+    if (acc && tok) push(acc, tok, `CLOUDFLARE_*_${i}`);
+  }
+
+  return out;
+}
+
 export function editConfigStatus(): {
+  accounts: number;
   configured: boolean;
   accountKey: string;
   tokenKey: string;
@@ -112,7 +183,9 @@ export function editConfigStatus(): {
   const found = discoverCloudflare();
   const plainAccount = pickEnv(ACCOUNT_KEYS);
   const plainToken = pickEnv(TOKEN_KEYS);
+  const all = discoverCloudflareAll();
   return {
+    accounts: all.length,
     configured: Boolean(found.accountId && found.token),
     accountKey: found.source.includes("+") ? found.source.split("+")[0].trim() : plainAccount.key,
     tokenKey: found.source.includes("+") ? found.source.split("+")[1].trim() : plainToken.key,
@@ -276,98 +349,13 @@ async function editWithFlux(
   return { ok: false, reason: lastError };
 }
 
-/** SDXL base — img2img رخيص، كيتبع الستايل و التعديلات البسيطة (ماشي تعليمات معقدة) */
-async function editWithSdxl(
-  parsed: { mime: string; bytes: Uint8Array; buffer: ArrayBuffer },
-  cleanPrompt: string,
-  accountId: string,
-  token: string,
-): Promise<EditResult> {
-  const url = endpoint(accountId, MODEL_SDXL);
-  const auth = { authorization: `Bearer ${token}` } as Record<string, string>;
-  const common = {
-    prompt: cleanPrompt,
-    negative_prompt: "blurry, low quality, distorted face, extra limbs, watermark, text",
-    num_steps: 20,
-    strength: 0.85,
-    guidance: 7.5,
-  };
-  const b64 = Buffer.from(parsed.bytes).toString("base64");
-
-  const attempts: { name: string; run: () => Promise<Response> }[] = [
-    {
-      name: "json:image_b64",
-      run: () =>
-        fetch(url, {
-          method: "POST",
-          headers: { ...auth, "content-type": "application/json" },
-          body: JSON.stringify({ ...common, image_b64: b64 }),
-        }),
-    },
-    {
-      name: "json:image_array",
-      run: () =>
-        fetch(url, {
-          method: "POST",
-          headers: { ...auth, "content-type": "application/json" },
-          body: JSON.stringify({ ...common, image: Array.from(parsed.bytes) }),
-        }),
-    },
-    {
-      name: "multipart:image",
-      run: () => {
-        const fd = new FormData();
-        for (const [k, v] of Object.entries(common)) fd.append(k, String(v));
-        const ext = parsed.mime.includes("png") ? "png" : parsed.mime.includes("webp") ? "webp" : "jpg";
-        fd.append("image", new Blob([parsed.buffer], { type: parsed.mime }), `input.${ext}`);
-        return fetch(url, { method: "POST", headers: auth, body: fd });
-      },
-    },
-  ];
-
-  let lastError = "sdxl: failed";
-  for (const attempt of attempts) {
-    try {
-      const r = await attempt.run();
-      const ct = (r.headers.get("content-type") || "").toLowerCase();
-      if (r.ok && ct.startsWith("image/")) {
-        const dataUrl = await binaryToDataUrl(r);
-        return { ok: true, dataUrl, model: MODEL_SDXL, neurons: readNeurons(r) };
-      }
-      const text = await r.text();
-      if (r.ok) {
-        try {
-          const j = JSON.parse(text) as CFResponse;
-          const img = pickImage(j?.result) || pickImage(j);
-          if (img) {
-            const dataUrl = img.startsWith("data:") ? img : `data:${sniffMime(img)};base64,${img}`;
-            return { ok: true, dataUrl: normDataUrl(dataUrl), model: MODEL_SDXL, neurons: readNeurons(r) };
-          }
-        } catch {
-          /* ماشي JSON */
-        }
-      }
-      lastError = `sdxl[${attempt.name}]: HTTP ${r.status} ${text.slice(0, 140)}`;
-    } catch (e) {
-      lastError = `sdxl[${attempt.name}]: ${e instanceof Error ? e.message : "network"}`;
-    }
-  }
-  return { ok: false, reason: lastError };
-}
-
 /**
  * كيعدّل صورة: imageDataUrl (data:image/...;base64,...) + تعليمة.
  * engine: auto (المتغير EDIT_ENGINE ولا flux) · flux · sdxl
  */
-export async function editImage(
-  imageDataUrl: string,
-  prompt: string,
-  engine: EditEngine = "auto",
-): Promise<EditResult> {
-  const discovered = discoverCloudflare();
-  const accountId = discovered.accountId;
-  const token = discovered.token;
-  if (!accountId || !token) return { ok: false, reason: "not_configured" };
+export async function editImage(imageDataUrl: string, prompt: string): Promise<EditResult> {
+  const creds = discoverCloudflareAll();
+  if (!creds.length) return { ok: false, reason: "not_configured" };
 
   const parsed = parseDataUrl(imageDataUrl);
   if (!parsed) return { ok: false, reason: "bad_image" };
@@ -375,27 +363,17 @@ export async function editImage(
 
   const cleanPrompt = (prompt || "").replace(/\s+/g, " ").trim().slice(0, 500) || "improve this photo";
 
-  const envEngine = (process.env.EDIT_ENGINE ?? "").trim().toLowerCase();
-  let first: EditEngine = engine;
-  if (first === "auto") first = envEngine === "sdxl" ? "sdxl" : "flux";
-  const second: EditEngine = first === "flux" ? "sdxl" : "flux";
+  // كنجرّبو كل حساب Cloudflare متوفر — إلا كمُلات حصة واحد، كندوزو لللي موراه
+  const errors: string[] = [];
+  for (const c of creds) {
+    const out = await editWithFlux(imageDataUrl, parsed, cleanPrompt, c.accountId, c.token);
+    if (out.ok) return out;
+    errors.push(out.reason);
+    const quota = /429|quota|neurons|4006|3040|limit|account limited/i.test(out.reason || "");
+    if (!quota) break; // خطأ فـ الصورة/التعليمة — ما كاين فايدة ندورو
+  }
 
-  const run = (which: EditEngine) =>
-    which === "sdxl"
-      ? editWithSdxl(parsed, cleanPrompt, accountId, token)
-      : editWithFlux(imageDataUrl, parsed, cleanPrompt, accountId, token);
-
-  // engine محدد بالضبط (sdxl/flux) = وضع تشخيص ⇒ كنرجعو الخطأ بلا احتياطي
-  if (engine === "flux" || engine === "sdxl") return run(engine);
-
-  const firstOut = await run(first);
-  if (firstOut.ok) return firstOut;
-
-  // إلا فشل الأول (حصة/موديل) — كنجرّبو الآخر قبل ما نطيحو
-  const secondOut = await run(second);
-  if (secondOut.ok) return secondOut;
-
-  return { ok: false, reason: `${firstOut.reason} | ${secondOut.reason}` };
+  return { ok: false, reason: errors.join(" | ").slice(0, 320) };
 }
 
 /** كيكشف نوع الصورة من أول بايتات (Cloudflare كيرجّع JPEG و كيقول PNG) */
