@@ -3,6 +3,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { editConfigStatus, editImage, editWithProvider, isEditConfigured, MODELS, providersStatus, parseDataUrl } from "@/lib/img-edit";
 import { hordeEnabled, hordeRegistered, hordeUser, submitHordeEdit } from "@/lib/horde";
 import { modelscopeEnabled, submitModelscopeEdit, modelscopeModel } from "@/lib/modelscope";
+import { geminiEnabled, geminiModel } from "@/lib/gemini-image";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -17,8 +18,14 @@ export async function GET(req: Request) {
   return NextResponse.json({
     ...status,
     model: MODELS.flux,
-    providers: { ...providersStatus(), modelscope: modelscopeEnabled() },
+    providers: {
+      ...providersStatus(),
+      modelscope: modelscopeEnabled(),
+      gemini: geminiEnabled(),
+    },
     modelscopeModel: modelscopeEnabled() ? modelscopeModel() : null,
+    geminiModel: geminiEnabled() ? geminiModel() : null,
+    horde: { enabled: hordeEnabled(), registered: hordeRegistered(), user: hordeInfo },
   });
 }
 
