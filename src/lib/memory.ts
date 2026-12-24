@@ -78,5 +78,5 @@ export function detectMemoryFacts(message: string): MemoryFact[] {
   tryRes(WORK_RE, "work", "مهنة/دراسة المستعمل");
   tryRes(PREF_RE, "preference", "تفضيل اللغة");
 
-  return out.slice(0, 2);
+  return out.slice(0, 4);
 }
