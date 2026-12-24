@@ -27,6 +27,22 @@ export type LiveSearch = {
 const FRESH_RE =
   /(اليوم|دابا|ضك|الآن|حاليا|حالياً|سعر|أسعار|ثمن|price|now|today|current|news|أخبار|اخبار|نتيجة|مباراة|طقس|weather|من فاز|شكون فاز|متى|كم|شحال|2025|2026)/i;
 
+/**
+ * كاشف أسئلة اللي كتحتاج معلومة حيّة/متغيّرة (سعر، نتيجة، طقس، أخبار...).
+ * كنخدمو بيه فـ الـ routing باش ما نخلّيوش النموذج يجاوب من راسو على حاجة متغيّرة.
+ */
+const LIVE_INTENT_RE =
+  /(سعر|أسعار|اسعار|ثمن|بورصة|عملة|عملات|بيتكوين|دولار|يورو|ذهب|نفط|سهم|أسهم|اليوم|دابا|ضك|الآن|حاليا|حالياً|price|rates?|stock|crypto|news|أخبار|اخبار|خبر|نتيجة|نتائج|مباراة|دوري|من فاز|شكون فاز|شكون ربح|انتخابات|طقس|weather|آخر|اخر|جديد|رئيس الحالي|كم عمر|شحال)/i;
+
+export function needsLiveData(text: string): boolean {
+  const t = (text || "").trim();
+  if (t.length < 3) return false;
+  if (LIVE_INTENT_RE.test(t)) return true;
+  // سنة حالية ولا السنة اللي فاتت = معلومات كتتبدّل
+  const y = new Date().getFullYear();
+  return new RegExp(`\\b(${y}|${y - 1})\\b`).test(t);
+}
+
 const TRUSTED_HOSTS = [
   "wikipedia.org",
   "wikidata.org",

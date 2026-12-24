@@ -4,7 +4,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { conversations, messages, type MessageMeta } from "@/db/schema";
 import { AIError, callAI, callAIStream, type ChatMsg } from "@/lib/ai";
-import { liveSearch } from "@/lib/search-live";
+import { liveSearch, needsLiveData } from "@/lib/search-live";
 import { isArabic } from "@/lib/web";
 import { IMAGE_SYSTEM, SIZES, STYLES, buildSystem } from "@/lib/prompts";
 import { gatherSources } from "@/lib/sources";
@@ -40,6 +40,10 @@ function routeAuto(text: string): string {
     return "image";
   }
   if (/(ابحث|بحث|اخبار|أخبار|آخر الأخبار|news|search|latest|who is|ما الجديد)/i.test(t)) {
+    return "search";
+  }
+  // سؤال على حاجة متغيّرة (سعر/نتيجة/طقس/سنة حالية) ⇒ بحث حتّى بلا ما يكتب «ابحث»
+  if (needsLiveData(text)) {
     return "search";
   }
   if (/(كود|برمجة|دالة|خطأ|bug|code|function|javascript|python|typescript|react|sql|api|css|html)/i.test(t)) {
@@ -197,7 +201,9 @@ export async function POST(req: Request) {
   if (!text) return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
   if (text.length > 8000) return NextResponse.json({ errorCode: "too_long" }, { status: 400 });
 
-  const service = requested === "auto" ? routeAuto(text) : requested;
+  let service = requested === "auto" ? routeAuto(text) : requested;
+  // حتى إلا اختار المستخدم «محادثة»، ما نخلّيوهش يخترع أرقام على حاجة متغيّرة
+  if (service === "chat" && needsLiveData(text)) service = "search";
 
   const options: Record<string, string> = {};
   for (const [k, v] of Object.entries(body.options ?? {})) {
