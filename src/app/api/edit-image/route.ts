@@ -26,6 +26,10 @@ export async function GET(req: Request) {
     modelscopeModel: modelscopeEnabled() ? modelscopeModel() : null,
     geminiModel: geminiEnabled() ? geminiModel() : null,
     horde: { enabled: hordeEnabled(), registered: hordeRegistered(), user: hordeInfo },
+    // تشخيص: سميّات المتغيرات الموجودة فـ وقت التشغيل (بلا أي قيمة سرية)
+    envNames: Object.keys(process.env)
+      .filter((k) => /MODELSCOPE|FREEAI|FREE_AI|HORDE|GEMINI|GOOGLE|CLOUD|CF_|AI_SLOT|POLLINATIONS|OPENROUTER|NVIDIA/i.test(k))
+      .sort(),
   });
 }
 
