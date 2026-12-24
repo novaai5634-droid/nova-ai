@@ -15,6 +15,7 @@ import { SERVICE_MAP } from "@/lib/services";
 import { detectUserCorrection, getLearningsContext, isMemoryEnabled, saveLearnedFact } from "@/lib/learning";
 import { detectMemoryFacts } from "@/lib/memory";
 import { detectStudyIntent, studyDirective } from "@/lib/study";
+import { plainMath } from "@/lib/mathclean";
 import { reviewDraft } from "@/lib/ai-reviewer";
 
 export const dynamic = "force-dynamic";
@@ -181,16 +182,16 @@ async function generate(
       ...history.slice(0, -1).slice(-4),
       { role: "user", content: `${text}\n\nنتائج البحث:\n${ctx}` },
     ];
-    const content = onDelta
+    const raw = onDelta
       ? await callAIStream(msgs, { temperature: 0.1 }, onDelta)
       : await callAI(msgs, { temperature: 0.1 });
-    return { content, meta: { sources: live.results } };
+    return { content: plainMath(raw), meta: { sources: live.results } };
   }
 
   const genMsgs: ChatMsg[] = [{ role: "system", content: systemFinal }, ...history];
   const genOpts = { temperature: service === "code" || service === "translate" ? 0.1 : 0.2 };
-  const content = onDelta ? await callAIStream(genMsgs, genOpts, onDelta) : await callAI(genMsgs, genOpts);
-  return { content, meta: options.mode ? { mode: options.mode } : null };
+  const raw = onDelta ? await callAIStream(genMsgs, genOpts, onDelta) : await callAI(genMsgs, genOpts);
+  return { content: plainMath(raw), meta: options.mode ? { mode: options.mode } : null };
 }
 
 export async function POST(req: Request) {

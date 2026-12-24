@@ -141,7 +141,14 @@ export async function getLearningsContext(userId: string, query: string): Promis
 
   // 1) الحقائق الثابتة (اسم، مدينة، مهنة، لغة) — دايماً، ماشي غير ملي تطابق السؤال
   const STABLE = new Set(["identity", "location", "work", "preference"]);
-  const stable = userFacts.filter((f) => STABLE.has(String(f.category ?? ""))).slice(0, 4);
+  // آخر قيمة لكل فئة (باش ما يبقاش «سطيف» و «ها» بجوج)
+  const latestByCat = new Map<string, string>();
+  for (const f of userFacts) {
+    const c = String(f.category ?? "");
+    if (!STABLE.has(c) || latestByCat.has(c)) continue;
+    latestByCat.set(c, f.fact);
+  }
+  const stable = [...latestByCat.values()].slice(0, 4).map((fact) => ({ fact, query: "", category: "" }));
 
   // 2) التصحيحات/المعارف المرتبطة بالسؤال الحالي
   const queryLower = query.toLowerCase();

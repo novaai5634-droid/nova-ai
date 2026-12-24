@@ -55,9 +55,16 @@ function cleanValue(raw: string): string {
 }
 
 /** كنستخرجو الحقائق الثابتة من رسالة المستعمل */
+const BAD_VALUES = new Set([
+  "ها","هي","هو","هم","هما","فيه","فيها","فينا","فيك","في","من","على","لي","ليه","واش","شنو","كيفاش","علاش",
+  "you","it","there","here","that","this","a","an","the","and","or","me","my",
+]);
+
 export function detectMemoryFacts(message: string): MemoryFact[] {
   const text = (message || "").trim();
   if (text.length < 5 || text.length > 800) return [];
+  // 🚫 الأسئلة ما كيدكّلروش حقائق: «فينا نسكن؟» ماشي حقيقة
+  if (/[?؟]\s*$/.test(text)) return [];
   const out: MemoryFact[] = [];
 
   const tryRes = (res: RegExp[], category: MemoryCategory, label: string) => {
@@ -67,7 +74,9 @@ export function detectMemoryFacts(message: string): MemoryFact[] {
       const val = cleanValue(m[1]);
       if (val.length < 2 || val.length > 60) continue;
       // ما ناخدوش كلمات زايدة كيما "هو" ولا "من"
-      if (/^(هو|هي|من|في|فـ|the|a|an)$/i.test(val)) continue;
+      if (BAD_VALUES.has(val.toLowerCase())) continue;
+      // بقايا أفعال ولا ضمائر = ماشي حقيقة
+      if (/(نسكن|كنسكن|كنتخدم|نخدم|اسمي|كنسمى)\b/.test(val)) continue;
       out.push({ category, fact: `${label}: ${val}` });
       return;
     }
