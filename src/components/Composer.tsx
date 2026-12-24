@@ -48,12 +48,41 @@ function PaperclipIcon({ className = "w-4 h-4" }: { className?: string }) {
   );
 }
 
+/** كتقرا الصورة و كتصغّرها (1024px, JPEG) باش تتصيفط للتعديل بلا ما تعمّر النت */
+async function imageToDataUrl(file: File, max = 1024): Promise<string> {
+  const raw = await new Promise<string>((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result ?? ""));
+    fr.onerror = () => reject(new Error("read failed"));
+    fr.readAsDataURL(file);
+  });
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("decode failed"));
+      el.src = raw;
+    });
+    const scale = Math.min(1, max / Math.max(img.width || max, img.height || max));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round((img.width || max) * scale));
+    canvas.height = Math.max(1, Math.round((img.height || max) * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return raw;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.85);
+  } catch {
+    return raw;
+  }
+}
+
 async function extractFile(file: File): Promise<Attachment> {
   const isImage = file.type.startsWith("image/");
   const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
   let content = "";
   if (isImage) {
-    content = `[Image attached: ${file.name}. The image pixels are not available to the AI in this version. Do not claim to have inspected it; ask the user to describe it or paste any visible text.]`;
+    // 📷 كنصيفطو صورة حقيقية (base64 مصغّرة) باش نقدر نعدّلوها
+    content = await imageToDataUrl(file);
   } else if (isPdf) {
     content = `[PDF attached: ${file.name}. Reliable PDF text extraction is not available in this version. Do not infer or invent the document contents; ask the user to paste the relevant text.]`;
   } else {
@@ -68,7 +97,7 @@ async function extractFile(file: File): Promise<Attachment> {
     name: file.name,
     size: file.size,
     type: file.type,
-    content: content.slice(0, 30_000),
+    content: content.startsWith("data:image/") ? content : content.slice(0, 30_000),
   };
 }
 

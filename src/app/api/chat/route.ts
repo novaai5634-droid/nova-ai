@@ -16,6 +16,7 @@ import { detectUserCorrection, getLearningsContext, isMemoryEnabled, saveLearned
 import { detectMemoryFacts } from "@/lib/memory";
 import { detectStudyIntent, studyDirective } from "@/lib/study";
 import { plainMath } from "@/lib/mathclean";
+import { editImage } from "@/lib/img-edit";
 import { reviewDraft } from "@/lib/ai-reviewer";
 
 export const dynamic = "force-dynamic";
@@ -92,6 +93,25 @@ async function generate(
   locale: Locale,
   onDelta?: (delta: string) => void,
 ): Promise<{ content: string; meta: MessageMeta | null }> {
+  // ---------- تعديل صورة المستعمل (img2img) ----------
+  const photo = options.__photoDataUrl;
+  if (photo) {
+    const wantsAnalysis = /(حلل|حلّل|اشرح|وصف|شنو فيها|شنو كاين|اقرا|إقرا|ocr|describe|analy)/i.test(text);
+    if (!wantsAnalysis) {
+      const out = await editImage(photo, text);
+      if (out.ok) {
+        return { content: "هاك الصورة المعدّلة ✨ (قولّي إلا بغيتي تغيير آخر)", meta: { image: { url: out.dataUrl, prompt: text } } };
+      }
+      const msg =
+        out.reason === "not_configured"
+          ? "تعديل الصور مازال ما متفعلش فـ السيرفر. (خاصنا مفتاح مزوّد التعديل.)"
+          : out.reason === "too_large"
+            ? "الصورة كبيرة بزاف — جرّب صورة أصغر (أقل من 4 ميغا)."
+            : "ما قدرتش نعدّل الصورة دابا. جرّب مرة أخرى، ولا صيغ التعليمة بشكل أبسط.";
+      return { content: msg, meta: null };
+    }
+  }
+
   // ---------- Image generation ----------
   if (service === "image") {
     let enPrompt = text;
@@ -274,14 +294,23 @@ export async function POST(req: Request) {
     .returning();
 
   let promptText = text;
+  // 📷 صورة مرفقة: كتتعالج كتعديل صورة، ماشي كنص
+  let photoDataUrl: string | undefined;
+  if (body.attachments?.length) {
+    const img = body.attachments.find(
+      (a) => (a.type ?? "").startsWith("image/") && (a.content ?? "").startsWith("data:image/"),
+    );
+    if (img?.content) photoDataUrl = img.content;
+  }
   if (body.attachments && body.attachments.length > 0) {
     const filesBlock = body.attachments
+      .filter((a) => !(a.type ?? "").startsWith("image/"))
       .map(
         (a) =>
           `[ملف مرفق: ${a.name} (${Math.round(a.size / 1024)} KB)]\n\`\`\`\n${(a.content || "").slice(0, 30_000)}\n\`\`\``,
       )
       .join("\n\n");
-    promptText = `${filesBlock}\n\n[طلب المستخدم]:\n${text}`;
+    promptText = filesBlock ? `${filesBlock}\n\n[طلب المستخدم]:\n${text}` : text;
   }
 
   const recent = await db
@@ -315,8 +344,14 @@ export async function POST(req: Request) {
         // 🔎 باش الواجهة تقول «كنقلّب فـ المصادر…» عوض ما تبقى شاعلة بلا خبر
         if (service === "search") send("searching", { q: text.slice(0, 120) });
         try {
-          const generated = await generate(user.id, service, promptText, options, history, locale, (d) =>
-            send("delta", { t: d }),
+          const generated = await generate(
+            user.id,
+            service,
+            promptText,
+            photoDataUrl ? { ...options, __photoDataUrl: photoDataUrl } : options,
+            history,
+            locale,
+            (d) => send("delta", { t: d }),
           );
           const finalMeta: MessageMeta | null = {
             ...(generated.meta ?? {}),
@@ -355,7 +390,14 @@ export async function POST(req: Request) {
   }
 
   try {
-    const generated = await generate(user.id, service, promptText, options, history, locale);
+    const generated = await generate(
+      user.id,
+      service,
+      promptText,
+      photoDataUrl ? { ...options, __photoDataUrl: photoDataUrl } : options,
+      history,
+      locale,
+    );
     let content = generated.content;
     let reviewed = false;
 
