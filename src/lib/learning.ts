@@ -1,10 +1,53 @@
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { aiLearnings } from "@/db/schema";
 
 // Keep learned facts private to each account, both in memory and in Postgres.
-const memoryCache = new Map<string, { query: string; fact: string }[]>();
+const memoryCache = new Map<string, { query: string; fact: string; category?: string }[]>();
 const lastCacheSync = new Map<string, number>();
+
+
+/* ---------------- إعدادات الذاكرة (بلا جدول جديد) ---------------- */
+const settingCache = new Map<string, { on: boolean; at: number }>();
+const MEMORY_OFF = "memory=off";
+
+export async function isMemoryEnabled(userId: string): Promise<boolean> {
+  const c = settingCache.get(userId);
+  if (c && Date.now() - c.at < 60_000) return c.on;
+  try {
+    const rows = await db
+      .select({ fact: aiLearnings.learnedFact })
+      .from(aiLearnings)
+      .where(eq(aiLearnings.userId, userId))
+      .limit(200);
+    const on = !rows.some((r) => r.fact === MEMORY_OFF);
+    settingCache.set(userId, { on, at: Date.now() });
+    return on;
+  } catch {
+    return true; // إلا طاح الاستعلام، ما نعطّلوش الذاكرة
+  }
+}
+
+export async function setMemoryEnabled(userId: string, enabled: boolean): Promise<void> {
+  try {
+    if (enabled) {
+      await db
+        .delete(aiLearnings)
+        .where(and(eq(aiLearnings.userId, userId), eq(aiLearnings.category, "setting")));
+    } else {
+      await db.insert(aiLearnings).values({
+        userId,
+        triggerQuery: "settings",
+        learnedFact: MEMORY_OFF,
+        category: "setting",
+      });
+    }
+    settingCache.set(userId, { on: enabled, at: Date.now() });
+    clearLearningCache(userId);
+  } catch {
+    /* fail-safe */
+  }
+}
 
 export function clearLearningCache(userId: string): void {
   memoryCache.delete(userId);
@@ -80,12 +123,12 @@ export async function getLearningsContext(userId: string, query: string): Promis
   if (now - lastSync > 60_000) {
     try {
       const rows = await db
-        .select({ query: aiLearnings.triggerQuery, fact: aiLearnings.learnedFact })
+        .select({ query: aiLearnings.triggerQuery, fact: aiLearnings.learnedFact, category: aiLearnings.category })
         .from(aiLearnings)
         .where(eq(aiLearnings.userId, userId))
         .orderBy(desc(aiLearnings.createdAt))
-        .limit(10);
-      memoryCache.set(userId, rows);
+        .limit(30);
+      memoryCache.set(userId, rows.filter((r) => r.category !== "setting"));
       lastCacheSync.set(userId, now);
     } catch {
       // Table may not exist yet
@@ -93,19 +136,24 @@ export async function getLearningsContext(userId: string, query: string): Promis
     }
   }
 
-  const userFacts = memoryCache.get(userId) ?? [];
+  const userFacts = (memoryCache.get(userId) ?? []).filter((f) => f.fact !== MEMORY_OFF);
   if (userFacts.length === 0) return "";
 
-  // Find relevant or recent learnings
+  // 1) الحقائق الثابتة (اسم، مدينة، مهنة، لغة) — دايماً، ماشي غير ملي تطابق السؤال
+  const STABLE = new Set(["identity", "location", "work", "preference"]);
+  const stable = userFacts.filter((f) => STABLE.has(String(f.category ?? ""))).slice(0, 4);
+
+  // 2) التصحيحات/المعارف المرتبطة بالسؤال الحالي
   const queryLower = query.toLowerCase();
-  const matched = userFacts.filter((m) => {
-    const words = m.query.toLowerCase().split(/\s+/).filter((w) => w.length > 3);
+  const matched = userFacts.filter((f) => {
+    if (STABLE.has(String(f.category ?? ""))) return false;
+    const words = f.query.toLowerCase().split(/\s+/).filter((w) => w.length > 3);
     return words.some((w) => queryLower.includes(w));
   });
 
-  const selected = matched.length > 0 ? matched.slice(0, 3) : userFacts.slice(0, 2);
+  const selected = [...stable, ...matched.slice(0, 2)];
   if (selected.length === 0) return "";
 
   const lines = selected.map((item) => `• ${item.fact}`).join("\n");
-  return `[معارف وتصحيحات تم تعلّمها تلقائياً من المحادثات السابقة]:\n${lines}`;
+  return `[ذاكرة المستعمل — خدّمها بلا ما تعاود تسقسي:\n${lines}\nاستعمل الاسم/المدينة كيما هوما، و ما تقولش للمستعمل بلي عندك «ذاكرة» ولا «ملف»]`;
 }

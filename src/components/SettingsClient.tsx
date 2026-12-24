@@ -27,6 +27,8 @@ export default function SettingsClient() {
   const [ready, setReady] = useState(false);
   const [learnings, setLearnings] = useState<LearningItem[]>([]);
   const [clearingMemory, setClearingMemory] = useState(false);
+  const [memoryOn, setMemoryOn] = useState(true);
+  const [savingMemory, setSavingMemory] = useState(false);
 
   useEffect(() => {
     fetch("/api/auth/me")
@@ -66,7 +68,10 @@ export default function SettingsClient() {
     if (!me?.id) return;
     fetch("/api/settings/learnings")
       .then((res) => res.json())
-      .then((data: { learnings?: LearningItem[] }) => setLearnings(data.learnings ?? []))
+      .then((data: { learnings?: LearningItem[]; enabled?: boolean }) => {
+        setLearnings(data.learnings ?? []);
+        if (typeof data.enabled === "boolean") setMemoryOn(data.enabled);
+      })
       .catch(() => undefined);
   }, [me?.id]);
 
@@ -109,6 +114,26 @@ export default function SettingsClient() {
       setNotice(t("errGeneric"));
     } finally {
       setClearingMemory(false);
+    }
+  };
+
+  const toggleMemory = async () => {
+    const next = !memoryOn;
+    setSavingMemory(true);
+    setMemoryOn(next); // تفاؤلي
+    try {
+      const res = await fetch("/api/settings/learnings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: next }),
+      });
+      if (!res.ok) throw new Error("toggle failed");
+      setNotice(next ? "الذاكرة مشغّلة: غادي نتفكّر اسمك، مدينتك و أسلوبك." : "الذاكرة متوقفة: ما غاديش نحفظ حتى حاجة.");
+    } catch {
+      setMemoryOn(!next);
+      setNotice(t("errGeneric"));
+    } finally {
+      setSavingMemory(false);
     }
   };
 
@@ -229,6 +254,21 @@ export default function SettingsClient() {
               <div>
                 <h2 className="text-base font-extrabold text-slate-900 dark:text-white">{t("memoryTitle")}</h2>
                 <p className="mt-1 max-w-2xl text-xs leading-5 text-slate-500 dark:text-slate-400">{t("memoryDescription")}</p>
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">تشغيل الذاكرة</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={memoryOn}
+                  onClick={toggleMemory}
+                  disabled={savingMemory}
+                  className={`relative h-6 w-11 rounded-full transition disabled:opacity-50 ${memoryOn ? "bg-emerald-500" : "bg-slate-300 dark:bg-white/15"}`}
+                >
+                  <span
+                    className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${memoryOn ? "left-[22px]" : "left-0.5"}`}
+                  />
+                </button>
               </div>
               <button
                 onClick={clearMemory}

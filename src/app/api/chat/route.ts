@@ -12,7 +12,9 @@ import { applyMathHint } from "@/lib/math-tool";
 import { DEFAULT_LOCALE, getDict, isLocale, type Locale } from "@/lib/i18n";
 import { getCurrentUser } from "@/lib/auth";
 import { SERVICE_MAP } from "@/lib/services";
-import { detectUserCorrection, getLearningsContext, saveLearnedFact } from "@/lib/learning";
+import { detectUserCorrection, getLearningsContext, isMemoryEnabled, saveLearnedFact } from "@/lib/learning";
+import { detectMemoryFacts } from "@/lib/memory";
+import { detectStudyIntent, studyDirective } from "@/lib/study";
 import { reviewDraft } from "@/lib/ai-reviewer";
 
 export const dynamic = "force-dynamic";
@@ -130,7 +132,10 @@ async function generate(
   const learnedContext = await getLearningsContext(userId, text);
   const system = buildSystem(service, options, locale, learnedContext);
   if (!system) throw new AIError("Unknown service.", "failed");
-  const systemWithHint = applyMathHint(system, text);
+  let systemWithHint = applyMathHint(system, text);
+  // 🎓 وضع الدراسة: تمارين · مشاريع · دروس — توجيه إضافي بلا ما نبدلو الخدمة
+  const studyKind = service === "chat" ? detectStudyIntent(text) : null;
+  if (studyKind) systemWithHint = `${systemWithHint}\n\n${studyDirective(studyKind)}`;
   const { block: __srcBlock } = await gatherSources(text);
   const systemFinal = __srcBlock ? systemWithHint + String.fromCharCode(10, 10) + __srcBlock : systemWithHint;
 
@@ -166,6 +171,7 @@ async function generate(
       "إذا ما كانش الجواب موجود صراحة فيها، قول «ما لقيتش معلومة موثوقة على هاد السؤال» و اكتفي بهاد الجملة.",
       "ممنوع تخترع أرقام ولا أسعار ولا تواريخ ولا مصادر. كل رقم كتذكرو لازم يبان نصّه فنص المصدر و تنسبو للمصدر [n].",
       "إذا كانت المصادر قديمة ولا متعارضة، قولها بصراحة مع التاريخ.",
+      "إذا المصادر عطاو أرقام مختلفة على نفس الحاجة (سعر/عدد/نتيجة)، اذكرهم بجوج ولا أكثر مع اسم المصدر و تاريخ كل واحد، و بيّن بلي كاين اختلاف. ممنوع تختار رقم واحد و تسكت على الآخر.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -222,6 +228,14 @@ export async function POST(req: Request) {
   const correctionFact = detectUserCorrection(text);
   if (correctionFact) {
     await saveLearnedFact(user.id, text, correctionFact, service);
+  }
+
+  // 🧠 الذاكرة: حقائق ثابتة (اسم، مدينة، مهنة، لغة) — إلا كانت الذاكرة مفتوحة
+  const memoryFacts = detectMemoryFacts(text);
+  if (memoryFacts.length && (await isMemoryEnabled(user.id))) {
+    for (const f of memoryFacts) {
+      await saveLearnedFact(user.id, text, f.fact, f.category);
+    }
   }
 
   // Conversation
