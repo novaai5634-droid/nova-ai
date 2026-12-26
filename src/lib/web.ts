@@ -504,6 +504,176 @@ async function searx(q: string, ms = 4500): Promise<WebHit[]> {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * Vaaya Search — مصدر بحث ثاني (Tavily/Exa عبر بوابة مدفوعة 1¢/بحث)
+ * كيتفعّل غير إلا كان VAAYA_API_KEY · كيتطبّق سقف تكلفة + سقف يومي
+ * ------------------------------------------------------------------ */
+const VAAYA_DAILY_MAX = Number(process.env.VAAYA_SEARCH_DAILY_MAX ?? "10");
+let vaayaCalls = { day: "", n: 0 };
+
+function vaayaQuotaOk(): boolean {
+  const today = new Date().toISOString().slice(0, 10);
+  if (vaayaCalls.day !== today) vaayaCalls = { day: today, n: 0 };
+  return vaayaCalls.n < VAAYA_DAILY_MAX;
+}
+
+type VaayaPayload = {
+  ok?: boolean;
+  charged_cents?: number;
+  data?: {
+    results?: { title?: string; url?: string; content?: string; score?: number; published_date?: string }[];
+    answer?: string;
+  };
+  error?: string;
+};
+
+async function vaayaSearch(q: string, ms = 3800): Promise<WebHit[]> {
+  const key = env("VAAYA_API_KEY");
+  if (!key) return [];
+  if (env("VAAYA_SEARCH") === "0") return [];
+  if (!vaayaQuotaOk()) return [];
+
+  // الافتراضي: tavily/search (1¢ · نتائج مرتبة للـ RAG) · بديل: exa/search
+  const endpoint = (env("VAAYA_SEARCH_ENDPOINT") || "tavily/search").replace(/^\/+/, "");
+  const fresh = /(اليوم|دابا|الآن|حاليا|news|أخبار|اخبار|سعر|price|today|2026|2025|نتيجة)/i.test(q);
+  const body: Record<string, unknown> = {
+    query: q,
+    max_results: 6,
+    include_answer: true,
+    ...(fresh ? { topic: "news", time_range: "month" } : {}),
+    max_cost_cents: 1, // 🛡️ سقف: أي زيادة كترفض قبل ما تتحاسب
+  };
+
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    vaayaCalls.n += 1;
+    const r = await fetch(`https://vaaya.ai/api/run/${endpoint}`, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": "nova-" + Math.abs(hashCode(q)).toString(36),
+      },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) return [];
+    const d = (await r.json()) as VaayaPayload;
+    if (d?.ok === false || !d?.data) return [];
+
+    const out: WebHit[] = [];
+    for (const x of (d.data.results ?? []).slice(0, 6)) {
+      if (!x?.url) continue;
+      out.push({
+        title: String(x.title ?? "").slice(0, 200),
+        url: String(x.url),
+        snippet: String(x.content ?? "").replace(/\s+/g, " ").slice(0, 320),
+        provider: endpoint.startsWith("exa") ? "SearchB(exa)" : "SearchB(tavily)",
+        date: x.published_date ? String(x.published_date).slice(0, 10) : undefined,
+      });
+    }
+    // الجواب الملخّص: كنزيدوه كمصدر أول إلا ما كاينش نتائج
+    const ans = (d.data.answer ?? "").trim();
+    if (ans.length > 40 && out.length === 0) {
+      out.push({ title: "خلاصة بحث", url: "https://vaaya.ai", snippet: ans.slice(0, 320), provider: "SearchB(answer)" });
+    } else if (ans.length > 40 && out[0]) {
+      out[0] = { ...out[0], snippet: (ans + " — " + out[0].snippet).slice(0, 340) };
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function hashCode(s: string): number {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+  return h;
+}
+
+/**
+ * Bing News RSS — مصدر بحث «عادي» بلا مفتاح و خدام بالعربية و الإنجليزية.
+ * كيرجّع نتائج جديدة مع عنوان + وصف + رابط حقيقي (كنستخرجوه من bing redirect).
+ */
+function realBingUrl(link: string): string {
+  const m = /[?&]url=([^&]+)/.exec(link);
+  if (!m) return link;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return link;
+  }
+}
+
+async function bingNews(q: string, ms = 3500): Promise<WebHit[]> {
+  const url =
+    "https://www.bing.com/news/search?q=" + encodeURIComponent(q) + "&format=rss&count=12";
+  const xml = await get(url, ms, "application/rss+xml,application/xml,text/xml");
+  if (!xml) return [];
+  const out: WebHit[] = [];
+  for (const it of xmlItems(xml).slice(0, 10)) {
+    const title = stripTags(tag(it, "title"));
+    const link = realBingUrl(tag(it, "link"));
+    const desc = stripTags(tag(it, "description"));
+    const pub = tag(it, "pubDate");
+    if (!title || !link) continue;
+    out.push({
+      title: title.slice(0, 200),
+      url: link,
+      snippet: desc && desc !== title ? desc.slice(0, 300) : "",
+      provider: "BingNews",
+      date: pub ? new Date(pub).toISOString().slice(0, 10) : undefined,
+    });
+  }
+  return out;
+}
+
+/** Bing web RSS — بحث ويب عام بلا مفتاح (الأقوى مع اللغات اللاتينية) */
+async function bingWeb(q: string, ms = 3500): Promise<WebHit[]> {
+  const url =
+    "https://www.bing.com/search?q=" + encodeURIComponent(q) + "&format=rss&count=10";
+  const xml = await get(url, ms, "application/rss+xml,application/xml,text/xml");
+  if (!xml) return [];
+  const out: WebHit[] = [];
+  for (const it of xmlItems(xml).slice(0, 10)) {
+    const title = stripTags(tag(it, "title"));
+    const link = realBingUrl(tag(it, "link"));
+    const desc = stripTags(tag(it, "description"));
+    if (!title || !link || !/^https?:/i.test(link)) continue;
+    out.push({
+      title: title.slice(0, 200),
+      url: link,
+      snippet: desc && desc !== title ? desc.slice(0, 300) : "",
+      provider: "BingWeb",
+    });
+  }
+  return out;
+}
+
+/** Wikidata — كيغطي الاستعلامات العربية اللي المحرّكات العامة كتضيع فيها */
+async function wikidata(q: string, ms = 3000): Promise<WebHit[]> {
+  const ar = isArabic(q);
+  const lang = ar ? "ar" : "en";
+  const url =
+    "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&origin=*&limit=4" +
+    "&language=" + lang + "&uselang=" + lang +
+    "&search=" + encodeURIComponent(q);
+  const d = await getJson<{ search?: { id?: string; label?: string; description?: string }[] }>(url, ms);
+  if (!d?.search?.length) return [];
+  return d.search
+    .filter((x) => x?.id)
+    .slice(0, 4)
+    .map((x) => ({
+      title: `${x.label ?? x.id} — Wikidata`,
+      url: `https://www.wikidata.org/wiki/${x.id}`,
+      snippet: String(x.description ?? "").slice(0, 200),
+      provider: "Wikidata",
+    }));
+}
+
 /**
  * Jina Reader: كيقرا الصفحات اللي كيبلوكيوه لينا (Cloudflare، صفحات JS، CoinMarketCap...)
  * بلا مفتاح: 20 طلب/دقيقة · بمفتاح JINA_API_KEY: 500 طلب/دقيقة
@@ -563,6 +733,16 @@ export async function webSearch(rawQuery: string, budgetMs = 4500): Promise<WebH
     ddgIA(rawQuery, Math.min(3000, budgetMs)),
   ];
   if (!isArabic(rawQuery)) tasks.push(marginalia(rawQuery, 2500));
+
+  // 🆕 v28: مصدر بحث ثاني (مدفوع 1¢/بحث، بسقف) — كيتفعّل غير إلا كان VAAYA_API_KEY
+  tasks.push(vaayaSearch(rawQuery, Math.min(budgetMs, 3800)));
+
+  // 🆕 v27: مصادر بحث عامة إضافية (بلا مفتاح) — SEARCH_EXTRA=0 كيطفيها للقياس A/B
+  if (env("SEARCH_EXTRA") !== "0") {
+    tasks.push(bingNews(rawQuery, budgetMs));
+    tasks.push(wikidata(rawQuery, budgetMs));
+    if (!isArabic(rawQuery)) tasks.push(bingWeb(rawQuery, budgetMs));
+  }
 
   const settled = await Promise.all(tasks);
   const merged = dedupe(settled.flat()).filter((h) => h.url);
