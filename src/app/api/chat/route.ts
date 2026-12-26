@@ -5,7 +5,7 @@ import { db } from "@/db";
 import { conversations, messages, type MessageMeta } from "@/db/schema";
 import { AIError, callAI, callAIStream, type ChatMsg } from "@/lib/ai";
 import { liveSearch, needsLiveData } from "@/lib/search-live";
-import { isArabic, harvestNumbers } from "@/lib/web";
+import { isArabic, harvestNumbers, liveNumbers } from "@/lib/web";
 import { IMAGE_SYSTEM, SIZES, STYLES, buildSystem } from "@/lib/prompts";
 import { gatherSources } from "@/lib/sources";
 import { applyMathHint } from "@/lib/math-tool";
@@ -187,19 +187,67 @@ async function generate(
       return { content: msg, meta: null };
     }
 
+    // 🔢 أرقام حيّة مضمونة (بلا مفاتيح): صرف · ذهب · كريبتو — كتزاد كمصادر مرقّمة [n]
+    let allResults = live.results;
+    let liveNumBlock = "";
+    try {
+      const nums = await Promise.race([
+        liveNumbers(text, 4000),
+        new Promise<never[]>((r) => setTimeout(() => r([]), 5000)),
+      ]);
+      for (const n of nums) {
+        allResults = [
+          ...allResults,
+          { title: n.label, url: n.url, snippet: `${n.value}${n.asOf ? ` (${n.asOf})` : ""}` } as (typeof allResults)[number],
+        ];
+      }
+      liveNumBlock = nums
+        .map((n, k) => `[${live.results.length + k + 1}] ${n.label}${n.asOf ? ` (${n.asOf})` : ""}\n- ${n.value}`)
+        .join("\n\n");
+    } catch {
+      /* بلا أرقام حيّة — نكملو بالحصاد العادي */
+    }
+
     // 🔢 حصاد الأرقام: نقراو أعلى 3 مصادر و ناخدو الأرقام (أسعار، نسب، إحصاءات)
-    const harvested = await harvestNumbers(
-      live.results.slice(0, 3).map((r) => r.url),
+    let harvested = await harvestNumbers(
+      allResults.slice(0, 3).map((r) => r.url),
       3500,
       text,
     ).catch(() => []);
-    const factsBlock = harvested
-      .map((h) => `[${h.index}] ${h.url}\n- ` + h.facts.join("\n- "))
+
+    // 🔁 محاولة ثانية: السؤال على سعر/رقم مالي و الحصاد طلع خاوي
+    // (المصادر ديال الأخبار ما فيهاش السعر) → نعاودو بصيغة «صفحة سعر» و نزيدو المصادر
+    const PRICE_INTENT_RE =
+      /سعر|ثمن|أسعار|اسعار|صرف|عملة|دولار|يورو|ذهب|بيتكوين|بطالة|تضخم|price|prix|cours|rate|how much|دينار/i;
+    if (!harvested.length && PRICE_INTENT_RE.test(text)) {
+      const alt = isArabic(text) ? `${text} سعر اليوم مباشر` : `${text} live price today`;
+      const live2 = await Promise.race([
+        liveSearch(alt, 4),
+        new Promise<{ results: never[] }>((resolve) => setTimeout(() => resolve({ results: [] }), 5000)),
+      ]).catch(() => ({ results: [] as never[] }));
+      const extra = (live2.results ?? []).filter((r) => r.url && !allResults.some((x) => x.url === r.url));
+      if (extra.length) {
+        allResults = [...allResults, ...extra].slice(0, 8);
+        harvested = await harvestNumbers(
+          allResults.map((r) => r.url),
+          3000,
+          text,
+          6,
+        ).catch(() => []);
+      }
+    }
+    const factsBlock = [
+      liveNumBlock,
+      harvested
+        .map((h) => `[${h.index}] ${h.url}\n- ` + h.facts.join("\n- "))
+        .join("\n\n"),
+    ]
+      .filter(Boolean)
       .join("\n\n")
       .slice(0, 1800);
 
     const today = new Date().toISOString().slice(0, 10);
-    const ctx = live.results
+    const ctx = allResults
       .map((r, i) => `[${i + 1}] ${r.title}${r.date ? ` (${r.date})` : ""}\n${r.url}\n${r.snippet}`)
       .join("\n\n");
 
@@ -229,7 +277,7 @@ async function generate(
     const raw = onDelta
       ? await callAIStream(msgs, { temperature: 0.1 }, onDelta)
       : await callAI(msgs, { temperature: 0.1 });
-    return { content: plainMath(raw), meta: { sources: live.results } };
+    return { content: plainMath(raw), meta: { sources: allResults } };
   }
 
   const genMsgs: ChatMsg[] = [{ role: "system", content: systemFinal }, ...history];

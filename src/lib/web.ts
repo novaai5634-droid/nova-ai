@@ -800,11 +800,20 @@ function factsFromText(txt: string, query = "", max = 3): string[] {
 
 export type HarvestedFact = { url: string; index: number; facts: string[] };
 
-export async function harvestNumbers(urls: string[], budgetMs = 3500, query = ""): Promise<HarvestedFact[]> {
-  const targets = urls.filter((u) => u && /^https?:/i.test(u)).slice(0, 3);
+export async function harvestNumbers(
+  urls: string[],
+  budgetMs = 3500,
+  query = "",
+  maxPages = 3,
+): Promise<HarvestedFact[]> {
+  // index = مركز الرابط فـ اللائحة الأصلية (+1) باش يتوافق مع ترقيم [n] ديال المصادر
+  const targets = urls
+    .map((u, i) => ({ u, i }))
+    .filter((x) => x.u && /^https?:/i.test(x.u))
+    .slice(0, maxPages);
   if (!targets.length) return [];
   const work = Promise.all(
-    targets.map(async (url, i) => {
+    targets.map(async ({ u: url, i }) => {
       try {
         const txt = await readPage(url, budgetMs, 3000);
         return { url, index: i + 1, facts: factsFromText(txt, query) };
@@ -839,4 +848,120 @@ export async function readPage(url: string, ms = 3000, max = 1200): Promise<stri
   }
   if (txt.length > 80) cacheSet(ck, [{ title: url, url, snippet: txt, provider: "page" }]);
   return txt;
+}
+
+// ==================== أرقام حيّة مضمونة (بلا مفاتيح، بلا كارت) ====================
+// صرف العملات · سعر الذهب العالمي · الكريبتو — كلهم APIs مجانية كترجّع JSON مباشرة.
+export type LiveNumber = { label: string; value: string; url: string; asOf: string };
+
+const GOLD_OZ_G = 31.1034768; // غرام فـ أونصة
+const FX_URL = "https://open.er-api.com/v6/latest/USD";
+const GOLD_URL = "https://api.gold-api.com/price/XAU";
+const BTC_URLS = [
+  "https://api.coinbase.com/v2/prices/BTC-USD/spot",
+  "https://api.kraken.com/0/public/Ticker?pair=XBTUSD",
+];
+const ETH_URLS = ["https://api.coinbase.com/v2/prices/ETH-USD/spot"];
+
+function arabicNum(n: number, d = 2): string {
+  return n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+}
+
+async function cryptoUsd(urls: string[], ms: number): Promise<number | null> {
+  for (const u of urls) {
+    const j = await getJson<Record<string, unknown>>(u, ms);
+    if (!j) continue;
+    const v =
+      (j?.data as { amount?: string } | undefined)?.amount ??
+      (j?.result as Record<string, { c?: string[] }> | undefined)?.XXBTZUSD?.c?.[0] ??
+      (j?.result as Record<string, { c?: string[] }> | undefined)?.XETHZUSD?.c?.[0];
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
+
+/** كيرجّع أرقام حيّة موثوقة على السؤال (صرف/ذهب/كريبتو) — [] إلا ما كانش السؤال على رقم مالي */
+export async function liveNumbers(query = "", ms = 4000): Promise<LiveNumber[]> {
+  const q = (query || "").toLowerCase();
+  const wantsDzd = /دينار|dzd|جزائر|alger/.test(q);
+  const wantsGold = /ذهب|gold|xau|عيار|قيراط|karat/.test(q);
+  const wantsCrypto = /bitcoin|btc|بيتكوين|ethereum|(?<![a-z])eth(?![a-z])|إيثريوم|اثيريوم|crypto|عملة رقمية/.test(q);
+  const wantsFx = /دولار|dollar|usd|يورو|euro|(?<![a-z])eur(?![a-z])|دينار|dzd|صرف|exchange|cours|سعر الصرف|جنيه|pound|دينار/.test(q);
+  if (!wantsGold && !wantsCrypto && !wantsFx) return [];
+
+  const out: LiveNumber[] = [];
+  // 1) الصرف (أساس التحويل للدينار)
+  let dzd: number | null = null;
+  let eur: number | null = null;
+  let fxAsOf = "";
+  const fx = await getJson<{ rates?: Record<string, number>; time_last_update_utc?: string }>(FX_URL, ms);
+  if (fx?.rates) {
+    dzd = Number(fx.rates.DZD) || null;
+    eur = Number(fx.rates.EUR) || null;
+    fxAsOf = fx.time_last_update_utc ?? "";
+  }
+
+  const jobs: Promise<void>[] = [];
+
+  if (wantsGold) {
+    jobs.push(
+      (async () => {
+        const g = await getJson<{ price?: number; updatedAt?: string }>(GOLD_URL, ms);
+        const oz = Number(g?.price);
+        if (!Number.isFinite(oz) || oz <= 0) return;
+        const gram24Usd = oz / GOLD_OZ_G;
+        const asOf = (g?.updatedAt ?? "").replace("T", " ").replace("Z", " UTC");
+        const parts = [`أونصة الذهب العالمية = ${arabicNum(oz)} USD`, `غرام عيار 24 = ${arabicNum(gram24Usd)} USD`];
+        if (dzd) {
+          parts.push(
+            `غرام عيار 24 ≈ ${arabicNum(gram24Usd * dzd)} DZD`,
+            `غرام عيار 22 ≈ ${arabicNum((gram24Usd * 22 * dzd) / 24)} DZD`,
+            `غرام عيار 21 ≈ ${arabicNum((gram24Usd * 21 * dzd) / 24)} DZD`,
+            `(بسعر صرف 1 USD = ${arabicNum(dzd, 3)} DZD)`,
+          );
+        }
+        out.push({ label: "سعر الذهب العالمي (spot)", value: parts.join(" · "), url: GOLD_URL, asOf });
+      })(),
+    );
+  }
+
+  if (wantsCrypto) {
+    jobs.push(
+      (async () => {
+        const btc = await cryptoUsd(BTC_URLS, ms);
+        if (btc) {
+          const line = dzd
+            ? `1 BTC = ${arabicNum(btc)} USD ≈ ${arabicNum(btc * dzd)} DZD`
+            : `1 BTC = ${arabicNum(btc)} USD`;
+          out.push({ label: "بيتكوين (spot)", value: line, url: BTC_URLS[0], asOf: new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC" });
+        }
+        const eth = await cryptoUsd(ETH_URLS, ms);
+        if (eth) {
+          const line = dzd ? `1 ETH = ${arabicNum(eth)} USD ≈ ${arabicNum(eth * dzd)} DZD` : `1 ETH = ${arabicNum(eth)} USD`;
+          out.push({ label: "إيثيريوم (spot)", value: line, url: ETH_URLS[0], asOf: new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC" });
+        }
+      })(),
+    );
+  }
+
+  if (wantsFx && !wantsGold) {
+    jobs.push(
+      (async () => {
+        if (dzd) {
+          out.push({
+            label: "سعر الصرف USD→DZD",
+            value: `1 USD = ${arabicNum(dzd, 3)} DZD` + (eur ? ` · 1 EUR = ${arabicNum(dzd / eur, 3)} DZD` : ""),
+            url: FX_URL,
+            asOf: fxAsOf,
+          });
+        } else if (eur) {
+          out.push({ label: "سعر الصرف USD→EUR", value: `1 USD = ${arabicNum(eur, 4)} EUR`, url: FX_URL, asOf: fxAsOf });
+        }
+      })(),
+    );
+  }
+
+  await Promise.all(jobs);
+  return out.slice(0, 4);
 }
