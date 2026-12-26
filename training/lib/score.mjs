@@ -6,6 +6,10 @@ const norm = (s) =>
   String(s)
     .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
     .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[\u2080-\u2089]/g, (d) => String(d.charCodeAt(0) - 0x2080))
+    .replace(/[\u2070\u00B9\u00B2\u00B3\u2074-\u2079]/g, (d) =>
+      d === "\u2070" ? "0" : d === "\u00B9" ? "1" : d === "\u00B2" ? "2" : d === "\u00B3" ? "3" : String(d.charCodeAt(0) - 0x2070),
+    )
     .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
     .replace(/[\u200B-\u200F\uFEFF]/g, "")
     .replace(/[إأآٱ]/g, "ا")
@@ -68,7 +72,7 @@ function variants(key) {
 
 function score(c, answer) {
   const a = norm(answer);
-  const has = (k) => variants(k).some((v) => v.length >= 2 && a.includes(v));
+  const has = (k) => variants(k).some((v) => (v.length >= 2 || /^[0-9]+$/.test(v)) && a.includes(v));
   const missing = (c.must_include ?? []).filter((k) => !has(k));
   const forbidden = (c.must_not_include ?? []).filter((k) => has(k));
   if (missing.length) return { pass: false, reason: `ناقص: ${missing.join(" / ")}` };
