@@ -152,8 +152,11 @@ function getProviderCandidates(): ProviderCandidate[] {
     "upstage/solar-mini-4-5-free",
     "prime-intellect/intellect-4:free",
   ]);
-  if ((process.env.KILO_ENABLED ?? "1").trim() !== "0") {
-    kiloModels.forEach((model, mi) => {
+  // ⚠️ مقيس: تفعيلها بالافتراضي **كيضرّ** (الجودة 85%→80%، الزمن 2.5s→7.8s)
+  //    ⇒ مطفيّة بالافتراضي. شغّلها غير إلا خلصت الحصص: KILO_ENABLED=1
+  const kiloMax = Math.max(1, Math.min(4, Number(process.env.KILO_MAX_MODELS ?? "1")));
+  if ((process.env.KILO_ENABLED ?? "0").trim() === "1") {
+    kiloModels.slice(0, kiloMax).forEach((model, mi) => {
       list.push({
         id: `kilo_${mi + 1}`,
         name: `Free Gateway ${model}`,
@@ -168,7 +171,17 @@ function getProviderCandidates(): ProviderCandidate[] {
 
   // 0.6 مزوّدين مجانيين اختياريين: كيتفعّلو غير إلا كان المفتاح موجود (بلا ما نطلبو من المستخدم)
   const freeOptional: { env: string; id: string; name: string; url: string; models: string[] }[] = [
-    { env: "VAAYA_API_KEY", id: "vaaya", name: "Free Tier A", url: "https://vaaya.ai/api/llm/v1", models: modelsFromEnv("VAAYA_MODELS", [process.env.VAAYA_MODEL || "kimi-k2"]) },
+    // موديلات مجانية مؤكّدة (200k توكن/يوم): vaaya/free · gpt-oss-120b:free · gemma-4-26b:free · deepseek-v4.1-flash:free
+    {
+      env: "VAAYA_API_KEY",
+      id: "vaaya",
+      name: "Free Tier A",
+      url: "https://vaaya.ai/api/llm/v1",
+      models: modelsFromEnv("VAAYA_MODELS", [
+        process.env.VAAYA_MODEL || "vaaya/free",
+        "openai/gpt-oss-120b:free",
+      ]),
+    },
     { env: "CHUTES_API_KEY", id: "chutes", name: "Free Tier B", url: "https://llm.chutes.ai/v1", models: modelsFromEnv("CHUTES_MODELS", [process.env.CHUTES_MODEL || "deepseek-ai/DeepSeek-V3"]) },
   ];
   for (const fp of freeOptional) {

@@ -5,12 +5,13 @@ import { db } from "@/db";
 import { conversations, messages, type MessageMeta } from "@/db/schema";
 import { AIError, callAI, callAIStream, type ChatMsg } from "@/lib/ai";
 import { liveSearch, needsLiveData } from "@/lib/search-live";
-import { isArabic } from "@/lib/web";
+import { isArabic, harvestNumbers } from "@/lib/web";
 import { IMAGE_SYSTEM, SIZES, STYLES, buildSystem } from "@/lib/prompts";
 import { gatherSources } from "@/lib/sources";
 import { applyMathHint } from "@/lib/math-tool";
 import { DEFAULT_LOCALE, getDict, isLocale, type Locale } from "@/lib/i18n";
 import { getCurrentUser } from "@/lib/auth";
+import { auditAnswer, buildBrainBlock, repairInstruction } from "@/lib/brain";
 import { SERVICE_MAP } from "@/lib/services";
 import { detectUserCorrection, getLearningsContext, isMemoryEnabled, saveLearnedFact } from "@/lib/learning";
 import { detectMemoryFacts } from "@/lib/memory";
@@ -160,6 +161,11 @@ async function generate(
   // 🎓 وضع الدراسة: تمارين · مشاريع · دروس — توجيه إضافي بلا ما نبدلو الخدمة
   const studyKind = service === "chat" ? detectStudyIntent(text) : null;
   if (studyKind) systemWithHint = `${systemWithHint}\n\n${studyDirective(studyKind)}`;
+  // 🧠 طبقة المهارات + بروتوكول الجودة (تغطية كل المجالات)
+  if (service !== "image") {
+    const brain = buildBrainBlock(text, service);
+    if (brain) systemWithHint = `${systemWithHint}\n\n${brain}`;
+  }
   const { block: __srcBlock } = await gatherSources(text);
   const systemFinal = __srcBlock ? systemWithHint + String.fromCharCode(10, 10) + __srcBlock : systemWithHint;
 
@@ -181,6 +187,17 @@ async function generate(
       return { content: msg, meta: null };
     }
 
+    // 🔢 حصاد الأرقام: نقراو أعلى 3 مصادر و ناخدو الأرقام (أسعار، نسب، إحصاءات)
+    const harvested = await harvestNumbers(
+      live.results.slice(0, 3).map((r) => r.url),
+      3500,
+      text,
+    ).catch(() => []);
+    const factsBlock = harvested
+      .map((h) => `[${h.index}] ${h.url}\n- ` + h.facts.join("\n- "))
+      .join("\n\n")
+      .slice(0, 1800);
+
     const today = new Date().toISOString().slice(0, 10);
     const ctx = live.results
       .map((r, i) => `[${i + 1}] ${r.title}${r.date ? ` (${r.date})` : ""}\n${r.url}\n${r.snippet}`)
@@ -196,6 +213,10 @@ async function generate(
       "ممنوع تخترع أرقام ولا أسعار ولا تواريخ ولا مصادر. كل رقم كتذكرو لازم يبان نصّه فنص المصدر و تنسبو للمصدر [n].",
       "إذا كانت المصادر قديمة ولا متعارضة، قولها بصراحة مع التاريخ.",
       "إذا المصادر عطاو أرقام مختلفة على نفس الحاجة (سعر/عدد/نتيجة)، اذكرهم بجوج ولا أكثر مع اسم المصدر و تاريخ كل واحد، و بيّن بلي كاين اختلاف. ممنوع تختار رقم واحد و تسكت على الآخر.",
+      factsBlock
+        ? "أرقام مقتبسة حرفياً من المصادر (موثوقة — استعملها و انسبها لرقم المصدر [n]):\n" + factsBlock + "\nإذا كان الرقم اللي يسأل عليه المستخدم موجود فوق، استعملو مباشرة و ممنوع تقول «ما لقيتش»."
+        : "",
+      factsBlock ? "" : "ما قدرناش نقراو أرقام من الصفحات — إلا كان السؤال على رقم محدد، قول بصراحة بلي المصادر ما عطاتش الرقم و اقترح على المستخدم يعاود أو يعطيني رابط.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -404,6 +425,40 @@ export async function POST(req: Request) {
     let content = generated.content;
     let reviewed = false;
 
+    // 🔍 تدقيق آلي محلي (0 تكلفة) + إصلاح واحد إلا كان خلل كبير
+    let repaired = false;
+    const audit = service === "image"
+      ? null
+      : auditAnswer({
+          question: text,
+          answer: content,
+          hasSources: Boolean(generated.meta?.sources?.length),
+        });
+    if (audit && audit.severity === "major") {
+      const note = repairInstruction(audit, isArabic(text) ? "ar" : "en");
+      if (note) {
+        try {
+          const fixed = await Promise.race([
+            callAI(
+              [
+                { role: "system", content: "أنت محرّر دقيق. أخرج الإجابة النهائية فقط." },
+                { role: "user", content: `${note}\n\nالسؤال:\n${text}\n\nالمسودة:\n${content}` },
+              ],
+              { temperature: 0.1 },
+            ),
+            new Promise<string>((_, rej) => setTimeout(() => rej(new Error("repair_timeout")), 20_000)),
+          ]);
+          if (fixed && fixed.trim().length > 20) {
+            content = fixed.trim();
+            repaired = true;
+            reviewed = true;
+          }
+        } catch {
+          /* الإصلاح فشل ⇒ نبقاو على المسودة الأصلية، ما نكسرش الجواب */
+        }
+      }
+    }
+
     if (service !== "image" && process.env.AI_REVIEWER_API_KEY) {
       const review = await reviewDraft({
         question: text,
@@ -421,6 +476,7 @@ export async function POST(req: Request) {
       ...(generated.meta ?? {}),
       ...(requested === "auto" ? { mode: service, auto: true } : {}),
       ...(reviewed ? { reviewed: true } : {}),
+      ...(repaired ? { repaired: true } : {}),
     };
     const [assistantRow] = await db
       .insert(messages)

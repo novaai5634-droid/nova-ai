@@ -750,6 +750,76 @@ export async function webSearch(rawQuery: string, budgetMs = 4500): Promise<WebH
   return merged;
 }
 
+/* ------------------------------------------------------------------ *
+ * حصاد الأرقام — يقرا أعلى المصادر و ياخذ الجمل اللي فيها أرقام + وحدات
+ * الهدف: «أسعار الذهب اليوم» ترجّع رقم حقيقي ماشي «ما لقيتش».
+ * ------------------------------------------------------------------ */
+const UNIT_RE = /(دج|دينار|DA\b|DZD|دولار|\$|يورو|€|%|غرام|جرام|كغ|كلغ|كم|مليون|مليار|نقطة|درجة|نسمة|برميل|أونصة|اوقية|أوقية)/;
+const NUM_RE = /\d[\d.,\u00A0 ]{0,14}\d|\d/;
+
+/** جمل مفيدة: رقم + وحدة، مرتبة حسب الصلة بالسؤال، بلا حشو تنقّل */
+const NOISE_RE = /(★|مراجعات|App Store|Google Play|How high will|How low will|contracts|Cookies|cookie|تسجيل الدخول|اشترك|newsletter|subscribe)/i;
+
+function factsFromText(txt: string, query = "", max = 3): string[] {
+  if (!txt) return [];
+  const clean = txt.replace(/\s+/g, " ").trim();
+  const chunks = clean.split(/(?<=[.!؟?])\s+|\s[|•·]\s|\s-\s/);
+  const qTok = (query.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter(
+    (w) => !/^(في|من|على|عن|اليوم|شنو|واش|هي|هو|the|and|for|with|price|today)$/i.test(w),
+  );
+  const scored: { s: string; score: number }[] = [];
+  const seen = new Set<string>();
+  for (const c of chunks) {
+    const s = c.trim();
+    if (s.length < 8 || s.length > 200) continue;
+    if (!NUM_RE.test(s) || !UNIT_RE.test(s)) continue;
+    if (NOISE_RE.test(s)) continue;
+    const k = s.replace(/\d/g, "#").slice(0, 40);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const low = s.toLowerCase();
+    let score = 0;
+    for (const t of qTok) if (low.includes(t.toLowerCase())) score += 2;
+    if (/(سعر|أسعار|price|rate|equals|=|يعادل)/i.test(s)) score += 2;
+    if (/(دج|دينار|DZD|دولار|USD|€|يورو)/i.test(s)) score += 1;
+    if (/\d[\d.,\u00A0 ]{2,}/.test(s)) score += 1;
+    if (score <= 0) continue;
+    // أسئلة السعر: خاصنا رقم ملتصق بعملة ولا معادلة تحويل — ماشي أي رقم
+    if (/(سعر|أسعار|price|rate|بكم)/i.test(query)) {
+      const priceShape = /([\d][\d.,\u00A0 ]{0,12}\s*(دج|دينار|DZD|USD|دولار|\$|€|يورو|BTC|أونصة))/i.test(s) ||
+        /(=\s*[\d])/.test(s) ||
+        /(سعر|price)/i.test(s);
+      if (!priceShape) continue;
+      if (/(How Much|How high|How low|Could|توقع|prediction|contracts)/i.test(s)) continue;
+    }
+    scored.push({ s, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, max).map((x) => x.s);
+}
+
+export type HarvestedFact = { url: string; index: number; facts: string[] };
+
+export async function harvestNumbers(urls: string[], budgetMs = 3500, query = ""): Promise<HarvestedFact[]> {
+  const targets = urls.filter((u) => u && /^https?:/i.test(u)).slice(0, 3);
+  if (!targets.length) return [];
+  const work = Promise.all(
+    targets.map(async (url, i) => {
+      try {
+        const txt = await readPage(url, budgetMs, 3000);
+        return { url, index: i + 1, facts: factsFromText(txt, query) };
+      } catch {
+        return { url, index: i + 1, facts: [] as string[] };
+      }
+    }),
+  );
+  const res = await Promise.race([
+    work,
+    new Promise<HarvestedFact[]>((r) => setTimeout(() => r([]), budgetMs + 500)),
+  ]);
+  return (res ?? []).filter((x) => x.facts.length);
+}
+
 /** يقرا صفحة ويب ويرجع نصها */
 export async function readPage(url: string, ms = 3000, max = 1200): Promise<string> {
   if (!/^https?:\/\//i.test(url)) return "";
