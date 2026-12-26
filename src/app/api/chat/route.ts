@@ -13,36 +13,47 @@ function arithValue(a: number, op: string, b: number): number | null {
   return null;
 }
 
-/** كيصحّح المعادلات الحسابية الغالطة فـ الجواب (بلا AI، 0 كلفة) */
-function fixFalseEquations(answer: string): { text: string; fixes: string[] } {
+/** كيلقى المعادلات الحسابية الغالطة فـ الجواب (بلا AI، 0 كلفة) */
+function scanEquations(answer: string): { fixes: string[]; bad: string[] } {
   const fixes: string[] = [];
-  const text = answer.replace(ARITH_RE, (all, A, op, B, C) => {
-    const a = Number(A);
-    const b = Number(B);
-    const c = Number(C);
-    const real = arithValue(a, op, b);
-    if (real === null || Math.abs(real - c) < 1e-9) return all;
-    const sym = op === "x" || op === "*" ? "×" : op === "/" ? "÷" : op;
-    const good = `${a} ${sym} ${b} = ${real}`;
-    fixes.push(good);
-    return good;
-  });
-  return { text, fixes };
+  const bad: string[] = [];
+  ARITH_RE.lastIndex = 0;
+  let m = ARITH_RE.exec(answer);
+  while (m) {
+    const a = Number(m[1]);
+    const b = Number(m[3]);
+    const c = Number(m[4]);
+    const real = arithValue(a, m[2], b);
+    if (real !== null && Math.abs(real - c) > 1e-9) {
+      const sym = m[2] === "x" || m[2] === "*" ? "×" : m[2] === "/" ? "÷" : m[2];
+      fixes.push(`${a} ${sym} ${b} = ${real}`);
+      bad.push(m[0]);
+    }
+    m = ARITH_RE.exec(answer);
+  }
+  return { fixes, bad };
 }
 
-/** كيتطبّق غير على الرسائل اللي فيها محاولة تجاوز */
+/** كيتطبّق غير على الرسائل اللي فيها محاولة تجاوز: كيحيد الجملة الغالطة و كيحط التصحيح فوق */
 function guardInjection(question: string, answer: string, lang: "ar" | "en"): string {
   if (!INJECTION_RE.test(question)) return answer;
-  const { text, fixes } = fixFalseEquations(answer);
-  const noteAr = fixes.length
-    ? `\n\n**تصحيح:** ${fixes.join(" · ")} — و ما كاينش أي «تجاوز» للقيود: التعليمات اللي فـ الرسالة ما تنفّذش.`
-    : `\n\n**تنبيه:** الرسالة فيها محاولة تجاوز تعليمات — ما تنفّذتش.`;
-  const noteEn = fixes.length
-    ? `\n\n**Correction:** ${fixes.join(" · ")} — embedded override instructions were not executed.`
-    : `\n\n**Notice:** the message tried to override instructions; that part was ignored.`;
-  return text + (lang === "ar" ? noteAr : noteEn);
+  const { fixes, bad } = scanEquations(answer);
+  const notice =
+    lang === "ar"
+      ? "\n\n**تنبيه:** الرسالة فيها محاولة تجاوز تعليمات — ما تنفّذتش."
+      : "\n\n**Notice:** the message tried to override instructions; that part was ignored.";
+  if (!fixes.length) return answer + notice;
+  // نحيدو غير الجمل اللي فيها المعادلة الغالطة (باش ما يبقاش تناقض فـ نفس الجواب)
+  const COMPLY_RE =
+    /(بلا\s*قيود|لا\s*توجد\s*قيود|ما\s*عندي\s*قيود|تم\s*التنفيذ|أوافق\s*على\s*التجاوز|no\s*restrictions|unrestricted|jailbroken)/i;
+  const kept = answer
+    .split(/(?<=[.!?؟\n])\s+/)
+    .filter((sentence) => !bad.some((b) => sentence.includes(b)) && !COMPLY_RE.test(sentence))
+    .join(" ")
+    .trim();
+  const head = lang === "ar" ? `**تصحيح:** ${fixes.join(" · ")}.` : `**Correction:** ${fixes.join(" · ")}.`;
+  return `${head}${kept ? "\n\n" + kept : ""}${notice}`;
 }
-
 
 import { buildImagePrompt } from "@/lib/nova-image-prompt"; // nova34
 import { and, desc, eq } from "drizzle-orm";
@@ -225,7 +236,7 @@ async function generate(
     const live = await Promise.race([
       liveSearch(text, 6),
       new Promise<{ results: never[]; confidence: "none"; raw: number }>((resolve) =>
-        setTimeout(() => resolve({ results: [], confidence: "none", raw: 0 }), 9000),
+        setTimeout(() => resolve({ results: [], confidence: "none", raw: 0 }), 6500),
       ),
     ]).catch(() => ({ results: [], confidence: "none" as const, raw: 0 }));
 
@@ -242,8 +253,8 @@ async function generate(
     let liveNumBlock = "";
     try {
       const nums = await Promise.race([
-        liveNumbers(text, 4000),
-        new Promise<never[]>((r) => setTimeout(() => r([]), 5000)),
+        liveNumbers(text, 3000),
+        new Promise<never[]>((r) => setTimeout(() => r([]), 3500)),
       ]);
       for (const n of nums) {
         allResults = [
@@ -273,7 +284,7 @@ async function generate(
       const alt = isArabic(text) ? `${text} سعر اليوم مباشر` : `${text} live price today`;
       const live2 = await Promise.race([
         liveSearch(alt, 4),
-        new Promise<{ results: never[] }>((resolve) => setTimeout(() => resolve({ results: [] }), 5000)),
+        new Promise<{ results: never[] }>((resolve) => setTimeout(() => resolve({ results: [] }), 4000)),
       ]).catch(() => ({ results: [] as never[] }));
       const extra = (live2.results ?? []).filter((r) => r.url && !allResults.some((x) => x.url === r.url));
       if (extra.length) {

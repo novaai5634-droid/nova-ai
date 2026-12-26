@@ -34,11 +34,11 @@ type ProviderCandidate = {
 };
 
 const DEBUG = process.env.AI_DEBUG === "1" || process.env.NODE_ENV !== "production";
-const REQUEST_TIMEOUT_MS = 22_000; // سقف لكل مزوّد (كان 90 ثانية → كان كيخلي السؤال يستنى)
-const TOTAL_BUDGET_MS = 32_000; // سقف عام لكل السلسلة
+const REQUEST_TIMEOUT_MS = 14_000; // سقف لكل مزوّد (كان 90 ثانية → كان كيخلي السؤال يستنى)
+const TOTAL_BUDGET_MS = 20_000; // سقف عام لكل السلسلة
 const COOLDOWN_DURATION_MS = 30_000; // 30s cooldown on 429/503/529 (كان 60s → كان كيطوّل البلاصة على الكل)
 const TIMEOUT_COOLDOWN_MS = 120_000; // مزوّد ضرب deadline → 2 min بعيد
-const SLOW_LATENCY_MS = 18_000; // أبطأ من هادا = كيتحبس 5 دقايق
+const SLOW_LATENCY_MS = 13_000; // أبطأ من هادا = كيتحبس 5 دقايق
 const SLOW_COOLDOWN_MS = 5 * 60_000;
 
 // In-memory circuit breaker cooldowns: candidateId -> timestamp when cooldown ends
@@ -59,7 +59,7 @@ function reward(candidateId: string): void {
   failStreak.delete(candidateId);
 }
 
-const HEDGE_AFTER_MS = 6_000; // إلا ما جاوبش المزوّد فـ 6 ثواني → نبعثو لثاني بموازاة
+const HEDGE_AFTER_MS = 4_500; // إلا ما جاوبش المزوّد فـ 6 ثواني → نبعثو لثاني بموازاة
 
 // In-memory response cache for instant 0-token answers (TTL: 20 mins, max 600 items)
 type CacheEntry = { content: string; expiresAt: number };
@@ -830,7 +830,7 @@ export async function callAI(messages: ChatMsg[], opts: Opts = {}): Promise<stri
   //    نستناو شوية ونعاودو — بزاف من الحالات كتنجح فـ الجولة الثانية.
   let forceRetry = new Set<string>();
   for (let round = 0; round < 2; round++) {
-    const roundDeadline = round === 0 ? Math.min(deadline, Date.now() + 20_000) : deadline;
+    const roundDeadline = round === 0 ? Math.min(deadline, Date.now() + 12_000) : deadline;
     const { content, rateLimited } = await runCascade(messages, opts, roundDeadline, forceRetry);
     if (content) {
       saveToCache(cacheKey, content);
