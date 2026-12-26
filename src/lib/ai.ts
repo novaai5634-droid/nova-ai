@@ -30,6 +30,7 @@ type ProviderCandidate = {
   headers?: Record<string, string>;
   supportsTemperature?: boolean;
   type?: "openai" | "anthropic";
+  free?: boolean;
 };
 
 const DEBUG = process.env.AI_DEBUG === "1" || process.env.NODE_ENV !== "production";
@@ -139,6 +140,53 @@ function getProviderCandidates(): ProviderCandidate[] {
       type: "anthropic",
     });
   });
+
+  // 0.5 مجاني بلا مفتاح: بوابة مفتوحة (بدون API key) — موديلات :free
+  //     KILO_URL / KILO_MODELS / KILO_KEY اختيارية للتجاوز
+  const kiloUrl = (process.env.KILO_URL || "https://api.kilo.ai/api/gateway").trim().replace(/\/+$/, "");
+  const kiloKey = (process.env.KILO_KEY || "").trim();
+  // الترتيب مبني على قياس حقيقي (training/reports/provider-eval.json):
+  //   auto-free = 85% / 7.5s · solar-mini = 75% / 2.4s (أسرع) · intellect = 429 متكرر · flint = بطيء جداً (تحيّد)
+  const kiloModels = modelsFromEnv("KILO_MODELS", [
+    "kilo-auto/free",
+    "upstage/solar-mini-4-5-free",
+    "prime-intellect/intellect-4:free",
+  ]);
+  if ((process.env.KILO_ENABLED ?? "1").trim() !== "0") {
+    kiloModels.forEach((model, mi) => {
+      list.push({
+        id: `kilo_${mi + 1}`,
+        name: `Free Gateway ${model}`,
+        url: `${kiloUrl}/chat/completions`,
+        key: kiloKey, // فارغ = بلا Authorization (البوابة كتبقبل بلا مفتاح)
+        model,
+        supportsTemperature: true,
+        free: true,
+      });
+    });
+  }
+
+  // 0.6 مزوّدين مجانيين اختياريين: كيتفعّلو غير إلا كان المفتاح موجود (بلا ما نطلبو من المستخدم)
+  const freeOptional: { env: string; id: string; name: string; url: string; models: string[] }[] = [
+    { env: "VAAYA_API_KEY", id: "vaaya", name: "Free Tier A", url: "https://vaaya.ai/api/llm/v1", models: modelsFromEnv("VAAYA_MODELS", [process.env.VAAYA_MODEL || "kimi-k2"]) },
+    { env: "CHUTES_API_KEY", id: "chutes", name: "Free Tier B", url: "https://llm.chutes.ai/v1", models: modelsFromEnv("CHUTES_MODELS", [process.env.CHUTES_MODEL || "deepseek-ai/DeepSeek-V3"]) },
+  ];
+  for (const fp of freeOptional) {
+    const keys = parseKeys(process.env[fp.env]);
+    keys.forEach((key, i) => {
+      fp.models.forEach((model, mi) => {
+        list.push({
+          id: `${fp.id}_${mi + 1}_${i + 1}`,
+          name: `${fp.name} (${model})`,
+          url: `${fp.url}/chat/completions`,
+          key,
+          model,
+          supportsTemperature: true,
+          free: true,
+        });
+      });
+    });
+  }
 
   // 1. Groq Cloud (High-speed LPU)
   const groqKeys = [...parseKeys(process.env.GROQ_API_KEY), ...parseKeys(process.env.GROQ_API_KEYS)];
@@ -297,6 +345,11 @@ function getProviderCandidates(): ProviderCandidate[] {
     }
   }
 
+  // 6.4 AI_FREE_FIRST=1 ⇒ المجاني بلا مفتاح كيتجرّب قبل الكل (بلا ما نحيدو الاحتياط)
+  if ((process.env.AI_FREE_FIRST ?? "").trim() === "1") {
+    list.sort((a, b) => Number(Boolean(b.free)) - Number(Boolean(a.free)));
+  }
+
   // 6.5 ترتيب المزوّدين: PROVIDER_PRIORITY=nvidia,groq,... (اختياري)
   const priorityRaw = (process.env.PROVIDER_PRIORITY || "").trim();
   if (priorityRaw) {
@@ -449,7 +502,7 @@ async function callSingleCandidate(
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${candidate.key}`,
+      ...(candidate.key ? { Authorization: `Bearer ${candidate.key}` } : {}),
       ...(candidate.headers || {}),
     },
     body: JSON.stringify(payload),
@@ -808,6 +861,7 @@ export async function callAI(messages: ChatMsg[], opts: Opts = {}): Promise<stri
  */
 export function getSystemPoolStats(): {
   totalConfigured: number;
+  freeConfigured: number;
   available: number;
   coolingDown: number;
   cachedAnswers: number;
@@ -823,6 +877,7 @@ export function getSystemPoolStats(): {
 
   return {
     totalConfigured: candidates.length,
+    freeConfigured: candidates.filter((c) => c.free).length,
     available: providers.filter((p) => p.ready).length,
     coolingDown: providers.filter((p) => !p.ready).length,
     cachedAnswers: answerCache.size,

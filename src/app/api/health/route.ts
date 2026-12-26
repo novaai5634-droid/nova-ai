@@ -20,13 +20,18 @@ export async function GET(req: Request) {
   }
 
   const status = dbOk ? 200 : 500;
+  // عدّادات فقط — بلا أسماء مزوّدين (قاعدة الخصوصية)
+  const poolCounts = (() => {
+    const p = getSystemPoolStats();
+    return { configured: p.totalConfigured, available: p.available, free: p.freeConfigured };
+  })();
   const secret = process.env.HEALTH_TOKEN ?? "";
   const url = new URL(req.url);
   const given = req.headers.get("x-health-token") ?? url.searchParams.get("token") ?? "";
 
   // بلا token مضبوط فـ البيئة → ما كاينش تفاصيل أبداً
   if (!secret || given !== secret) {
-    return Response.json({ ok: dbOk }, { status });
+    return Response.json({ ok: dbOk, pool: poolCounts }, { status });
   }
 
   const aiPool = getSystemPoolStats();

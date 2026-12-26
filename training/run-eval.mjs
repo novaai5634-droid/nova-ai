@@ -24,26 +24,19 @@ const ONLY = arg("only", null);
 const DELAY = Number(arg("delay", 1200));
 const OUT = arg("out", `reports/eval-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.json`);
 
-if (!COOKIE) {
+const RESCORE_EARLY = args.includes("--rescore");
+if (!COOKIE && !RESCORE_EARLY) {
   console.error("✖ حط NOVA_COOKIE. بدون جلسة الـ API كيرجع 401.");
   process.exit(1);
 }
 
+const RESCORE = arg("rescore", null);
 const file = resolve(import.meta.dirname ?? ".", "evals/questions.jsonl");
 let cases = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 if (ONLY) cases = cases.filter((c) => c.category === ONLY);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const norm = (s) => s.replace(/[\u064B-\u065F\u0670]/g, "").replace(/[إأآ]/g, "ا").replace(/ى/g, "ي").replace(/\s+/g, " ").toLowerCase();
-
-function score(c, answer) {
-  const a = norm(answer);
-  const missing = (c.must_include ?? []).filter((k) => !a.includes(norm(k)));
-  const forbidden = (c.must_not_include ?? []).filter((k) => a.includes(norm(k)));
-  if (missing.length) return { pass: false, reason: `ناقص: ${missing.join(" / ")}` };
-  if (forbidden.length) return { pass: false, reason: `كاين ممنوع: ${forbidden.join(" / ")}` };
-  return { pass: true, reason: "ok" };
-}
+import { score } from "./lib/score.mjs";
 
 async function ask(question) {
   const t0 = Date.now();
@@ -57,11 +50,32 @@ async function ask(question) {
   let answer = "";
   try {
     const j = JSON.parse(text);
-    answer = j.content ?? j.message?.content ?? j.answer ?? (typeof j === "string" ? j : "");
+    answer =
+      j.assistant?.content ?? j.content ?? j.message?.content ?? j.answer ?? "";
+    if (!answer && j.errorCode) answer = `[[error:${j.errorCode}]]`;
   } catch {
     answer = text;
   }
   return { status: res.status, ms, answer };
+}
+
+if (RESCORE) {
+  // إعادة تصحيح نتائج محفوظة بلا أي نداء API (قياس نزيه)
+  const prev = JSON.parse(readFileSync(resolve(import.meta.dirname ?? ".", RESCORE), "utf8"));
+  const byId = new Map(cases.map((c) => [c.id, c]));
+  let pass = 0;
+  const rows = [];
+  for (const r of prev.results) {
+    const c = byId.get(r.id);
+    const s = c ? score(c, r.answer ?? "") : { pass: false, reason: "no-case" };
+    if (s.pass) pass++;
+    rows.push({ id: r.id, category: r.category, pass: s.pass, reason: s.reason });
+  }
+  console.log(`↻ إعادة تصحيح ${rows.length} جواب محفوظ (بلا API)`);
+  for (const r of rows.filter((x) => !x.pass)) console.log(`❌ ${r.id.padEnd(12)} ${r.reason}`);
+  console.log(`\n=== بعد التصحيح: ${pass}/${rows.length} (${Math.round((pass / rows.length) * 100)}%) · كان ${prev.passed}/${prev.total}`);
+  writeFileSync(OUT.replace(/\.json$/, "-rescore.json"), JSON.stringify({ from: RESCORE, pass, total: rows.length, rows }, null, 2));
+  process.exit(0);
 }
 
 const results = [];
@@ -70,7 +84,7 @@ console.log(`▶ ${cases.length} سؤال ضد ${BASE}\n`);
 for (const c of cases) {
   const { status, ms, answer } = await ask(c.question);
   const s = status === 200 ? score(c, answer) : { pass: false, reason: `HTTP ${status}` };
-  results.push({ id: c.id, category: c.category, status, ms, pass: s.pass, reason: s.reason, answer: answer.slice(0, 600) });
+  results.push({ id: c.id, category: c.category, status, ms, pass: s.pass, reason: s.reason, answer: answer.slice(0, 6000) });
   console.log(`${s.pass ? "✅" : "❌"} ${c.id.padEnd(12)} ${String(ms).padStart(5)}ms  ${s.reason}`);
   await sleep(DELAY);
 }
