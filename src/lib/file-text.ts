@@ -4,6 +4,7 @@
  * EPUB · SRT/VTT · الكود (js/ts/py/sql…) · و حتى الأرشيف ZIP (كيتفكّك و كيتقرا).
  */
 import zlib from "node:zlib";
+import { join as pathJoin } from "node:path";
 import JSZip from "jszip";
 import { normalizePdfText, textQuality } from "./pdf-text";
 
@@ -139,32 +140,73 @@ export function builtinPdfText(buf: Buffer): { text: string; pages: number } {
   return { text: cleanPlainText(out.join("")), pages };
 }
 
-/**
- * PDF: المحرك الأساسي (pdf-parse) كيتحمّل ديناميكياً — إلا فشل (نسخة Node ولا bundling)
- * كيمشي مباشرة للمحرك الاحتياطي، و عمرو ما كيرمي exception.
- */
-async function pdfExtract(buf: Buffer): Promise<ExtractResult> {
-  let engine = "builtin";
-  let note: string | undefined;
-  try {
-    if (process.env.NOVA_NO_PDFPARSE !== "1") {
-      const mod: any = await import(/* webpackIgnore: false */ "pdf-parse");
-      const Ctor = mod?.PDFParse ?? mod?.default?.PDFParse ?? mod?.default;
-      if (typeof Ctor === "function") {
-        const parser = new Ctor({ data: new Uint8Array(buf) });
-        const res = await parser.getText();
-        await parser.destroy?.();
-        const t = normalizePdfText(res?.text ?? "");
-        if (t.length > 40) {
-          return { text: t, kind: "pdf", pages: res?.total ?? 0, chars: t.length, quality: textQuality(t), note: "engine=pdf-parse" };
-        }
-        note = "engine=pdf-parse (نص قليل)";
-      } else {
-        note = "engine=pdf-parse غير متاح";
+/** محرك PDF #1: pdfjs-dist مباشرة (بلا canvas) — أحسن جودة و كيفهم العربي */
+async function pdfjsExtract(buf: Buffer): Promise<{ text: string; pages: number; note: string }> {
+  const m: any = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const pdfjs = m?.getDocument ? m : (m?.default ?? m);
+  if (typeof pdfjs?.getDocument !== "function") throw new Error("pdfjs غير متاح");
+  const base = pathJoin(process.cwd(), "node_modules", "pdfjs-dist");
+  const doc = await pdfjs.getDocument({
+    data: new Uint8Array(buf),
+    cMapUrl: `${pathJoin(base, "cmaps")}/`,
+    cMapPacked: true,
+    standardFontDataUrl: `${pathJoin(base, "standard_fonts")}/`,
+    useSystemFonts: true,
+    isEvalSupported: false,
+    verbosity: 0,
+  }).promise;
+  const pages = doc.numPages ?? 0;
+  const parts: string[] = [];
+  for (let i = 1; i <= pages; i++) {
+    const page = await doc.getPage(i);
+    const tc = await page.getTextContent();
+    let line = "";
+    for (const it of tc.items as Array<{ str?: string; hasEOL?: boolean }>) {
+      line += it.str ?? "";
+      if (it.hasEOL) {
+        parts.push(line);
+        line = "";
       }
     }
-  } catch (err) {
-    note = `pdf-parse فشل: ${String((err as Error)?.message ?? err).slice(0, 70)}`;
+    if (line) parts.push(line);
+    parts.push("");
+    page.cleanup?.();
+  }
+  await doc.destroy?.();
+  return { text: parts.join("\n"), pages, note: "engine=pdfjs" };
+}
+
+/** محرك PDF #2: pdf-parse (كيتحمّل ديناميكياً) */
+async function pdfParseExtract(buf: Buffer): Promise<{ text: string; pages: number; note: string }> {
+  const mod: any = await import("pdf-parse");
+  const Ctor = mod?.PDFParse ?? mod?.default?.PDFParse ?? mod?.default;
+  if (typeof Ctor !== "function") throw new Error("pdf-parse غير متاح");
+  const parser = new Ctor({ data: new Uint8Array(buf) });
+  const res = await parser.getText();
+  await parser.destroy?.();
+  return { text: res?.text ?? "", pages: res?.total ?? 0, note: "engine=pdf-parse" };
+}
+
+/**
+ * PDF: 3 محرّكات بالترتيب (pdfjs ← pdf-parse ← محرك داخلي بلا مكتبات).
+ * عمرها ما كترمي exception، و كترجّع سبب فشل كل محرك باش نعرفو نصلحو.
+ */
+async function pdfExtract(buf: Buffer): Promise<ExtractResult> {
+  const diag: string[] = [];
+  for (const [name, fn] of [
+    ["pdfjs", pdfjsExtract],
+    ["pdf-parse", pdfParseExtract],
+  ] as const) {
+    try {
+      const r = await fn(buf);
+      const t = normalizePdfText(r.text);
+      if (t.length >= 60) {
+        return { text: t, kind: "pdf", pages: r.pages, chars: t.length, quality: textQuality(t), note: r.note };
+      }
+      diag.push(`${name}: نص قليل (${t.length})`);
+    } catch (err) {
+      diag.push(`${name}: ${String((err as Error)?.message ?? err).slice(0, 90)}`);
+    }
   }
   const fb = builtinPdfText(buf);
   let t = normalizePdfText(fb.text);
@@ -179,7 +221,7 @@ async function pdfExtract(buf: Buffer): Promise<ExtractResult> {
     pages: fb.pages,
     chars: t.length,
     quality: textQuality(t),
-    note: t ? `engine=${engine}${note ? ` · ${note}` : ""}` : "PDF بلا طبقة نص (ممسوح/تصاور) — ما نقدرش نقراه بلا OCR.",
+    note: t ? `engine=builtin · ${diag.join(" | ")}` : `PDF بلا طبقة نص · ${diag.join(" | ")}`,
   };
 }
 
