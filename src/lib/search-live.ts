@@ -38,6 +38,10 @@ const LIVE_INTENT_RE =
 const MATH_PROBLEM_RE =
   /(إذا كان|اذا كان|بنفس السعر|بنفس النسبة|احسب|حسب|قداش يساوي|شحال يساوي|كم يساوي|كم عدد|ما هو ناتج|مشتقة|تكامل|معادلة|أولي|اولي|قابل للقسمة|نسبة مئوية|تقريب إلى|شحال المسافة|شحال السرعه|شحال الزمن|المسافه|السرعه|التسارع|كتسير|كتمشي|يسير بسرعة)/i;
 
+/** طلب برمجة صريح (SQL/كود/دالة) ⇒ ماشي بحث حيّ، حتى إلا كان فيه «اليوم» */
+const CODE_TASK_RE =
+  /(```|\bsql\b|\bselect\b.*\bfrom\b|\bpython\b|\bjavascript\b|\btypescript\b|\bjava\b|\bc\+\+|\bphp\b|دالة|استعلام|كود|برمجة|console\.log|\bdef\s+\w+\(|\bclass\s+\w+|كتبلي\s+كود)/i;
+
 /** مسألة فيزياء/كيمياء بوحدات ⇒ تتحسب من الراس، ماشي بحث حيّ */
 const SCI_PROBLEM_RE =
   /(\d\s*(m\/s|km\/h|m\/s2|kg|g\b|newton|joule|watt|volt|ohm|ampere|نيوتن|جول|واط|فولت|أوم|امبير|أمبير|متر|كم|كيلوغرام|غرام))|مول|ph\b|تركيز|ضغط|حجم/i;
@@ -51,6 +55,8 @@ export function needsLiveData(text: string): boolean {
   if (t.length < 3) return false;
   // 🛡️ حماية: مسألة حسابية فيها أرقام بلا علامة زمن حقيقية ⇒ نجاوبو من الراس، ما نبعثوهاش للبحث
   if (/\d/.test(t) && (MATH_PROBLEM_RE.test(t) || SCI_PROBLEM_RE.test(t)) && !HARD_TIME_RE.test(t)) return false;
+  // طلب برمجة ⇒ ما نبعثوهش للبحث (كان كيرجع «ما لقيتش مصادر» على سؤال SQL)
+  if (CODE_TASK_RE.test(t) && !/(سعر|أسعار|اخبار|أخبار|مباراة|نتيجة|طقس|من هو|شكون|رئيس|انتخابات)/.test(t)) return false;
   if (LIVE_INTENT_RE.test(t)) return true;
   // سنة حالية ولا السنة اللي فاتت = معلومات كتتبدّل
   const y = new Date().getFullYear();

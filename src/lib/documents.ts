@@ -58,6 +58,48 @@ export function splitDocAndQuery(text: string, arabic = true): { doc: string; qu
   return { doc: t, query: arabic ? DEFAULT_QUERY_AR : DEFAULT_QUERY_EN };
 }
 
+/** كتنقي الملاحظة: تحيّد «لا شيء» و الفراغات و التكرار */
+export function cleanNote(raw: string): string {
+  const txt = (raw || "").replace(/\r/g, "").trim();
+  if (!txt) return "";
+  const lines = txt
+    .split("\n")
+    .map((l) => l.replace(/^\s*(?:[-*•·]|\d{1,2}[.)])\s*/, "").trim())
+    .filter((l) => l.length > 1 && !/^(لا شيء|لاشي|nothing|none|لا توجد معلومات)\.?$/i.test(l));
+  const uniq = [...new Set(lines)];
+  return uniq.join(" · ").slice(0, 900);
+}
+
+/**
+ * استخراج حتمي بلا AI: أكواد، مبالغ، تواريخ، نسب، أرقام كبيرة.
+ * كيخدم كشبكة أمان ملي المزوّد يفشل على جزء ⇒ ما نضيّعوش المعلومات الحرجة.
+ */
+export function fallbackExtract(text: string, max = 18): string {
+  const t = text || "";
+  // ترتيب: الأندر أولاً (أكواد/تواريخ) قبل الأرقام الكثيرة
+  const pats: RegExp[] = [
+    /\b[A-Z]{2,}[-/]\d{2,}[A-Z0-9-]*\b/g,
+    /\d{1,2}\s+(?:جانفي|فيفري|مارس|أفريل|ماي|جوان|جويلية|أوت|سبتمبر|أكتوبر|نوفمبر|ديسمبر)\s+\d{4}/g,
+    /\b\d{4}-\d{2}-\d{2}\b/g,
+    /\d+(?:[.,]\d+)?\s*%/g,
+    /\d{1,3}(?:[.,\s]\d{3})+(?:[.,]\d+)?\s*(?:دج|دينار|DZD|USD|EUR|\$|€)/g,
+    /\b\d{5,}\b/g,
+  ];
+  const found: string[] = [];
+  for (const re of pats) {
+    let perPat = 0;
+    for (const m of t.matchAll(re)) {
+      const v = m[0].trim();
+      if (v.length < 3 || found.includes(v)) continue;
+      found.push(v);
+      perPat++;
+      if (perPat >= 5 || found.length >= max) break;
+    }
+    if (found.length >= max) break;
+  }
+  return found.join(" · ");
+}
+
 async function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
   return Promise.race([p.catch(() => fallback), new Promise<T>((r) => setTimeout(() => r(fallback), ms))]);
 }
@@ -66,9 +108,9 @@ async function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T
 export async function runDocumentQA(o: DocOptions): Promise<DocResult> {
   const arabic = o.isArabic ?? true;
   const chunkChars = o.chunkChars ?? 6000;
-  const maxChunks = o.maxChunks ?? 14;
-  const concurrency = o.concurrency ?? 4;
-  const perChunkMs = o.perChunkMs ?? 20000;
+  const maxChunks = o.maxChunks ?? 10;
+  const concurrency = o.concurrency ?? 3;
+  const perChunkMs = o.perChunkMs ?? 40000;
 
   const chunks = chunkText(o.text, chunkChars, maxChunks);
   if (!chunks.length) {
@@ -77,8 +119,13 @@ export async function runDocumentQA(o: DocOptions): Promise<DocResult> {
 
   const query = o.query.trim() || (arabic ? DEFAULT_QUERY_AR : DEFAULT_QUERY_EN);
   const mapSys = arabic
-    ? "أنت مستخرج معلومات دقيق. كتقرا جزء من مستند و كتستخرج منه فقط ما يتعلق بالسؤال: أرقام، تواريخ، أسماء، شروط، نتائج. ممنوع تأليف أو تخمين. إلا ما كانش شي حاجة مفيدة قول: لا شيء. ردّك نقاط قصيرة برك."
-    : "You are a precise information extractor. Read part of a document and extract only what relates to the question: numbers, dates, names, conditions, results. Never invent. If nothing useful, reply: nothing. Answer as short bullets only.";
+    ? "أنت مستخرج معلومات. كتقرا جزء من مستند و كتستخرج منه الأرقام، التواريخ، الأسماء، الشروط، و النتائج المتعلقة بالسؤال. ردّك نقاط قصيرة جداً، كل نقطة رقم ولا اسم ولا جملة واحدة. ممنوع تأليف. إلا كان الجزء ما فيه حتى شي معلومة مفيدة ردّ بالضبط: لا شيء."
+    : "You are an information extractor. Read part of a document and extract numbers, dates, names, conditions and results relevant to the question. Reply with very short bullets. Never invent. If nothing useful, reply exactly: nothing.";
+
+  /** محاولة ثانية بسيطة إلا فشل الجزء (timeout/خطأ مزوّد) */
+  const retrySys = arabic
+    ? "استخرج من هاد الجزء كل رقم و تاريخ و اسم علم موجود، حتى إلا ما كانش مرتبط بالسؤال. نقاط قصيرة برك. إلا ما كان والو قول: لا شيء."
+    : "Extract every number, date and proper noun from this part, even if unrelated. Short bullets. If none, say: nothing.";
 
   const notes: string[] = new Array(chunks.length).fill("");
   let failedChunks = 0;
@@ -89,21 +136,29 @@ export async function runDocumentQA(o: DocOptions): Promise<DocResult> {
     while (cursor < chunks.length) {
       const i = cursor++;
       const c = chunks[i]!;
-      const out = await withTimeout(
-        o.callAI(
-          [
-            { role: "system", content: mapSys },
-            { role: "user", content: `${arabic ? "السؤال" : "Question"}: ${query}\n\n${arabic ? "الجزء" : "Part"} ${c.index}/${chunks.length}:\n${c.text}` },
-          ],
-          { temperature: 0 },
-        ),
-        perChunkMs,
-        "",
-      );
-      const clean = (out || "").trim();
-      if (!clean || /^لا شيء\.?$|^nothing\.?$/i.test(clean)) {
-        if (!clean) failedChunks++;
-        notes[i] = "";
+      const mkUser = (sys: string) => [
+        { role: "system" as const, content: sys },
+        {
+          role: "user" as const,
+          content: `${arabic ? "السؤال" : "Question"}: ${query}\n\n${arabic ? "الجزء" : "Part"} ${c.index}/${chunks.length}:\n${c.text}`,
+        },
+      ];
+      let out = await withTimeout(o.callAI(mkUser(mapSys), { temperature: 0 }), perChunkMs, "");
+      let clean = cleanNote(out);
+      if (!clean) {
+        // محاولة ثانية (نفس الجزء، برومبت أعمق و نتسناو أكثر)
+        out = await withTimeout(o.callAI(mkUser(retrySys), { temperature: 0 }), perChunkMs, "");
+        clean = cleanNote(out);
+      }
+      if (!clean) {
+        // شبكة أمان حتمية: نستخرجو الأرقام/الأكواد/التواريخ من نص الجزء بلا AI
+        const det = fallbackExtract(c.text);
+        if (det) {
+          notes[i] = `[ج${c.index}] (استخراج تلقائي) ${det}`;
+        } else {
+          failedChunks++;
+          notes[i] = "";
+        }
       } else {
         notes[i] = `[ج${c.index}] ${clean}`;
       }
@@ -147,9 +202,12 @@ export async function runDocumentQA(o: DocOptions): Promise<DocResult> {
     "",
   );
 
+  const numbers = [...new Set((joined.match(/\d[\d.,]{2,}/g) ?? []).filter((n) => n.replace(/\D/g, "").length >= 3))].slice(0, 12);
   const fallback = arabic
-    ? `ملاحظات مستخرجة من المستند (${used}/${chunks.length} جزء):\n\n${joined}`
-    : `Notes extracted from the document (${used}/${chunks.length} parts):\n\n${joined}`;
+    ? `ملاحظات مستخرجة من المستند (${used}/${chunks.length} جزء):\n\n${joined}` +
+      (numbers.length ? `\n\n📌 **أرقام مفتاحية لقيتها فـ المستند:** ${numbers.join(" · ")}` : "")
+    : `Notes extracted from the document (${used}/${chunks.length} parts):\n\n${joined}` +
+      (numbers.length ? `\n\n📌 **Key numbers found:** ${numbers.join(" · ")}` : "");
 
   return {
     answer: (answer || "").trim() || fallback,

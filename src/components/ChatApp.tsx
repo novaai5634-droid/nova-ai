@@ -162,6 +162,7 @@ function Workspace({
   const [copiedChat, setCopiedChat] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortCtrlRef = useRef<AbortController | null>(null);
+  const sendingRef = useRef(false);
 
   const loadHistory = useCallback(async () => {
     try {
@@ -263,12 +264,21 @@ function Workspace({
       abortCtrlRef.current.abort();
       abortCtrlRef.current = null;
     }
+    sendingRef.current = false;
     setLoading(false);
+    setMessages((prev) =>
+      prev
+        .map((m) => (m.streaming ? { ...m, streaming: false, searching: false } : m))
+        .filter((m) => !(m.role === "assistant" && !m.content.trim())),
+    );
   };
 
   const send = async (raw?: string, attachments?: Attachment[]) => {
     const text = (raw ?? input).trim();
     if ((!text && (!attachments || attachments.length === 0)) || loading) return;
+    // 🔒 قفل حقيقي: state «loading» كيتحدّث متأخر ⇒ ممكن جوج إرسالات فـ نفس اللحظة
+    if (sendingRef.current) return;
+    sendingRef.current = true;
     setInput("");
     setShowHome(false);
     const displayText =
@@ -284,6 +294,18 @@ function Workspace({
     ]);
     setElapsed(0);
     setLoading(true);
+
+    const failWith = (msg: string) =>
+      setMessages((prev) => {
+        const revIdx = [...prev].reverse().findIndex((m) => m.streaming);
+        if (revIdx === -1) {
+          return [...prev, { id: `e-${Date.now()}`, role: "assistant", content: msg, error: true, retryText: text }];
+        }
+        const at = prev.length - 1 - revIdx;
+        return prev.map((m, i) =>
+          i === at ? { ...m, content: msg, error: true, streaming: false, searching: false, retryText: text } : m,
+        );
+      });
 
     const controller = new AbortController();
     abortCtrlRef.current = controller;
@@ -431,24 +453,18 @@ function Workspace({
       }
     } catch (err) {
       if ((err as Error)?.name === "AbortError") {
-        setMessages((prev) => [
-          ...prev,
-          { id: `e-${Date.now()}`, role: "assistant", content: "تم إيقاف التوليد.", error: false },
-        ]);
+        // ⛔️ إيقاف: نمسحو أي فقاعة فارغة و نوقفو الـ streaming — بلا رسالة زايدة
+        setMessages((prev) =>
+          prev
+            .map((m) => (m.streaming ? { ...m, streaming: false, searching: false } : m))
+            .filter((m) => !(m.role === "assistant" && !m.content.trim())),
+        );
       } else {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `e-${Date.now()}`,
-            role: "assistant",
-            content: t("errNetwork"),
-            error: true,
-            retryText: text,
-          },
-        ]);
+        failWith(t("errNetwork"));
       }
     } finally {
       abortCtrlRef.current = null;
+      sendingRef.current = false;
       setLoading(false);
       void loadHistory();
     }
@@ -699,12 +715,24 @@ function Workspace({
                   </div>
                 )}
 
-                {messages.map((m) => (
-                  <MessageRow key={m.id} m={m} onRetry={(text) => void send(text)} />
-                ))}
+                {messages
+                  .filter((m) => !(m.streaming && !m.content.trim()))
+                  .filter((m, i, arr) => {
+                    // منع جوج أجوبة متطابقة متتاليين (كان كيبان «زوج» فـ الشاشة)
+                    if (i === 0 || m.role !== "assistant") return true;
+                    const prev = arr[i - 1]!;
+                    return !(
+                      prev.role === "assistant" &&
+                      m.content.trim().length > 0 &&
+                      prev.content.trim() === m.content.trim()
+                    );
+                  })
+                  .map((m) => (
+                    <MessageRow key={m.id} m={m} onRetry={(text) => void send(text)} />
+                  ))}
 
                 {/* Animated Loading Typing State with Stop Button */}
-                {loading && (
+                {loading && !messages.some((m) => m.streaming && m.content.trim()) && (
                   <div className="fade-up flex items-start gap-3">
                     <div className="mt-1 shrink-0">
                       <div className="p-1 rounded-xl bg-slate-100 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/[0.08]">

@@ -17,7 +17,9 @@
   "dependencies": {
     "dotenv": "17.3.1",
     "drizzle-orm": "0.45.2",
+    "jszip": "^3.10.2",
     "next": "16.4.6",
+    "pdf-parse": "^2.4.5",
     "pg": "8.20.0",
     "react": "19.2.6",
     "react-dom": "19.2.6",

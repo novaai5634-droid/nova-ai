@@ -76,20 +76,56 @@ async function imageToDataUrl(file: File, max = 1024): Promise<string> {
   }
 }
 
+/** ملف ⇒ base64 (بلا المقدمة data:...) */
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => {
+      const r = String(fr.result ?? "");
+      resolve(r.includes(",") ? r.slice(r.indexOf(",") + 1) : r);
+    };
+    fr.onerror = () => reject(new Error("read failed"));
+    fr.readAsDataURL(file);
+  });
+}
+
 async function extractFile(file: File): Promise<Attachment> {
   const isImage = file.type.startsWith("image/");
-  const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
   let content = "";
   if (isImage) {
     // 📷 كنصيفطو صورة حقيقية (base64 مصغّرة) باش نقدر نعدّلوها
     content = await imageToDataUrl(file);
-  } else if (isPdf) {
-    content = `[PDF attached: ${file.name}. Reliable PDF text extraction is not available in this version. Do not infer or invent the document contents; ask the user to paste the relevant text.]`;
   } else {
+    // 📄 أي صيغة (PDF · DOCX · PPTX · XLSX · CSV · ZIP · RTF …) ⇒ استخراج على السيرفر
     try {
-      content = await file.text();
+      const b64 = await fileToBase64(file);
+      const res = await fetch("/api/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: file.name, data: b64 }),
+      });
+      const j = (await res.json().catch(() => ({}))) as {
+        text?: string;
+        kind?: string;
+        pages?: number;
+        chars?: number;
+        note?: string;
+        errorCode?: string;
+      };
+      if (j.text && j.text.length > 5) {
+        const meta = `${j.kind ?? "ملف"}${j.pages ? ` · ${j.pages} صفحة` : ""}${j.chars ? ` · ${j.chars} حرف` : ""}`;
+        content = `[مستند: ${file.name} · ${meta}]${j.note ? ` (${j.note})` : ""}\n${j.text}`;
+      } else if (j.errorCode === "no_text") {
+        content = `[ملف: ${file.name}] ما لقيناش نص فيه (${j.note ?? "ممكن تصاور ماسحة"}). قول للمستخدم يلصق النص ولا يصوّر الصفحات.`;
+      } else {
+        content = `[ملف: ${file.name}] ما قدرناش نقراوه (${j.errorCode ?? "خطأ"}). ما تخترعش المحتوى — اطلب من المستخدم يلصق النص.`;
+      }
     } catch {
-      content = `[ملف: ${file.name}]`;
+      try {
+        content = await file.text();
+      } catch {
+        content = `[ملف: ${file.name}] فشل الاستخراج.`;
+      }
     }
   }
 
@@ -97,7 +133,7 @@ async function extractFile(file: File): Promise<Attachment> {
     name: file.name,
     size: file.size,
     type: file.type,
-    content: content.startsWith("data:image/") ? content : content.slice(0, 30_000),
+    content: content.startsWith("data:image/") ? content : content.slice(0, 150_000),
   };
 }
 
@@ -105,6 +141,7 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
   const { t, locale } = useApp();
   const taRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const submitLockRef = useRef(false);
   const [open, setOpen] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [readingFile, setReadingFile] = useState(false);
@@ -151,9 +188,14 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
   };
 
   const submitForm = () => {
+    if (submitLockRef.current) return; // منع Enter + كليك فنفس اللحظة
     if (loading || (!value.trim() && attachments.length === 0)) return;
+    submitLockRef.current = true;
     onSubmit(attachments);
     setAttachments([]);
+    window.setTimeout(() => {
+      submitLockRef.current = false;
+    }, 500);
   };
 
   return (
@@ -164,7 +206,7 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
         ref={fileInputRef}
         onChange={handleFileChange}
         multiple
-        accept=".txt,.md,.pdf,.json,.csv,.js,.ts,.py,.html,.css,.sql,.c,.cpp,.rs,.jpg,.png,.webp"
+        accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.rtf,.txt,.md,.json,.csv,.tsv,.xml,.yaml,.yml,.html,.epub,.zip,.srt,.vtt,.log,.ini,.js,.mjs,.ts,.tsx,.jsx,.py,.java,.c,.cpp,.cs,.go,.rs,.rb,.php,.sql,.sh,.ipynb,.jpg,.jpeg,.png,.webp,.gif"
         className="hidden"
       />
 

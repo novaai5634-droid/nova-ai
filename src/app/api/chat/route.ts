@@ -547,10 +547,18 @@ export async function POST(req: Request) {
       .filter((a) => !(a.type ?? "").startsWith("image/"))
       .map(
         (a) =>
-          `[ملف مرفق: ${a.name} (${Math.round(a.size / 1024)} KB)]\n\`\`\`\n${(a.content || "").slice(0, 30_000)}\n\`\`\``,
+          `[ملف مرفق: ${a.name} (${Math.round(a.size / 1024)} KB)]\n\`\`\`\n${(a.content || "").slice(0, 200_000)}\n\`\`\``,
       )
       .join("\n\n");
     promptText = filesBlock ? `${filesBlock}\n\n[طلب المستخدم]:\n${text}` : text;
+    // 📄 ملف نصي طويل (PDF/محاضرة) ⇒ وضع المستندات أوتوماتيكياً (تقطيع + استخراج)
+    const filesChars = body.attachments
+      .filter((a) => !(a.type ?? "").startsWith("image/"))
+      .reduce((n, a) => n + (a.content?.length ?? 0), 0);
+    if (filesChars > 7000 && (service === "chat" || service === "search")) {
+      service = "doc";
+      promptText = `${filesBlock}\n\nسؤال: ${text}`;
+    }
   }
 
   const recent = await db
