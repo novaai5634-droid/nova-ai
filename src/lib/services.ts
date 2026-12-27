@@ -74,6 +74,20 @@ export const SERVICES: Service[] = [
     badge: "bg-rose-500/10 text-rose-400 border-rose-500/20",
   },
   {
+    id: "doc",
+    icon: "📄",
+    gradient: "from-cyan-500/15 to-sky-500/15 text-cyan-400 border-cyan-500/20",
+    badge: "bg-cyan-500/10 text-cyan-400 border-cyan-500/20",
+    core: true,
+  },
+  {
+    id: "deep",
+    icon: "🧠",
+    gradient: "from-indigo-500/15 to-blue-500/15 text-indigo-400 border-indigo-500/20",
+    badge: "bg-indigo-500/10 text-indigo-400 border-indigo-500/20",
+    core: true,
+  },
+  {
     id: "learn",
     icon: "📚",
     gradient: "from-purple-500/15 to-violet-500/15 text-purple-400 border-purple-500/20",

@@ -55,12 +55,57 @@ function guardInjection(question: string, answer: string, lang: "ar" | "en"): st
   return `${head}${kept ? "\n\n" + kept : ""}${notice}`;
 }
 
+// ─────────────── عقد الإخراج: ضمانات حتمية لكل خدمة (بلا AI، 0 كلفة) ───────────────
+const HEALTH_DOC_RE = /(طبيب|مختص|استشر|راجع|doctor|physician|clinic)/i;
+const HEALTH_DISC_RE = /(تثقيفي|لا يغني|لا تعوّض|استشارة|educational|not a substitute)/i;
+
+/** خدمات الصحة: ضمان أعلام حمراء + تنبيه طبي (حتى إلا نساهم الموديل) */
+function ensureHealthSafety(answer: string, lang: "ar" | "en"): string {
+  if (HEALTH_DOC_RE.test(answer) && HEALTH_DISC_RE.test(answer)) return answer;
+  const tail =
+    lang === "ar"
+      ? "\n\n🚩 **أعلام حمراء:** إلا كان الألم قوي بزاف، ولا كيدوم أكثر من أسبوع، ولا معاه تنميل/ضعف فـ الرجلين ولا مشكل فـ التبوّل ولا حرارة ⇒ **راجع الطبيب بلا تأخير**.\n⚠️ **تنبيه:** هاد المعلومات تثقيفية و ما كتعوّضش استشارة الطبيب."
+      : "\n\n🚩 **Red flags:** severe pain, pain lasting > 1 week, numbness/weakness in the legs, bladder problems, or fever ⇒ **see a doctor promptly**.\n⚠️ **Note:** educational information only — not a substitute for medical advice.";
+  return answer.trim() + tail;
+}
+
+/** الترجمة: نحيدو المقدمة باش الجواب يبدا بالترجمة مباشرة */
+function stripTranslatePreamble(answer: string): string {
+  return answer
+    .replace(/^\s*(?:بالتأكيد[،,]?\s*)?(?:الترجمة\s*(?:إلى|الى|لفـ|ل)\s*[^:\n]{0,25}\s*:|إليك\s+الترجمة[^:\n]{0,25}\s*:|هذه\s+هي\s+الترجمة[^:\n]{0,25}\s*:|Translation[^:\n]{0,30}:)\s*/i, "")
+    .trim();
+}
+
+/** الكود: إلا جا كود بلا ``` كنغلّفوه (باش يبان منسّق و يتنفّذ) */
+function ensureCodeFence(answer: string): string {
+  if (/```/.test(answer)) return answer;
+  const looksCode = /(^|\n)\s*(function |const |let |class |def |import |public |#include|SELECT )/m.test(answer);
+  if (!looksCode) return answer;
+  const lang = /\bdef \w+\(/.test(answer) ? "python" : /\bSELECT \b/i.test(answer) ? "sql" : "javascript";
+  return "```" + lang + "\n" + answer.trim() + "\n```";
+}
+
+/** التنسيق النهائي حسب الخدمة */
+function enforceContract(service: string, answer: string, question: string): string {
+  const lang: "ar" | "en" = isArabic(question) ? "ar" : "en";
+  let a = answer.trim();
+  if (!a) return a;
+  // مقدّمات المجاملة
+  a = a.replace(/^\s*(بالتأكيد[!،,]?|بالطبع[!،,]?|طبعاً[!،,]?|Sure[!,]?|Certainly[!,]?|Of course[!,]?)\s*/i, "");
+  if (service === "translate") a = stripTranslatePreamble(a);
+  if (service === "code") a = ensureCodeFence(a);
+  if (service === "health") a = ensureHealthSafety(a, lang);
+  return a;
+}
+
 import { buildImagePrompt } from "@/lib/nova-image-prompt"; // nova34
 import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { conversations, messages, type MessageMeta } from "@/db/schema";
 import { AIError, callAI, callAIStream, type ChatMsg } from "@/lib/ai";
 import { liveSearch, needsLiveData } from "@/lib/search-live";
+import { isLongDocument } from "@/lib/chunk";
+import { runDocumentQA, splitDocAndQuery } from "@/lib/documents";
 import { isArabic, harvestNumbers, liveNumbers } from "@/lib/web";
 import { IMAGE_SYSTEM, SIZES, STYLES, buildSystem } from "@/lib/prompts";
 import { gatherSources } from "@/lib/sources";
@@ -150,6 +195,59 @@ async function generate(
   locale: Locale,
   onDelta?: (delta: string) => void,
 ): Promise<{ content: string; meta: MessageMeta | null }> {
+  // ---------- 📄 وضع المستندات: تقطيع + استخراج + تجميع (نصوص طويلة) ----------
+  if (service === "doc") {
+    const arabic = isArabic(text);
+    const { doc, query } = splitDocAndQuery(text, arabic);
+    const r = await runDocumentQA({
+      text: doc || text,
+      query,
+      isArabic: arabic,
+      callAI: (msgs, opts) => callAI(msgs as ChatMsg[], opts),
+    });
+    const head = arabic
+      ? `📄 **تحليل المستند** — ${r.chunks} جزء${r.used < r.chunks ? ` (استُعمل ${r.used})` : ""}${r.truncated ? " · المستند طويل: تحلّل الجزء الأول" : ""}\n\n`
+      : `📄 **Document analysis** — ${r.chunks} parts${r.used < r.chunks ? ` (used ${r.used})` : ""}${r.truncated ? " · long document: first part analysed" : ""}\n\n`;
+    return { content: head + r.answer, meta: { doc: { chunks: r.chunks, used: r.used, truncated: r.truncated } } as MessageMeta };
+  }
+
+  // ---------- 🧠 وضع التفكير العميق: خطة ⇒ حل ⇒ تدقيق ----------
+  if (service === "deep") {
+    const arabic = isArabic(text);
+    const planSys = arabic
+      ? "أنت مخطط حلول. قسّم السؤال لخطوات صغيرة مرقّمة فقط، بلا حل و بلا نتيجة."
+      : "You are a solution planner. Break the question into numbered small steps only, no solution.";
+    const plan = await callAI(
+      [
+        { role: "system", content: planSys },
+        { role: "user", content: text },
+      ],
+      { temperature: 0.2 },
+    ).catch(() => "");
+    const draftSys = buildSystem("deep", options, locale, "") ?? "";
+    const draft = await callAI(
+      [
+        { role: "system", content: draftSys + "\n\nنفّذ الخطة خطوة بخطوة، و تحقق من كل حساب قبل ما تكتبو." },
+        { role: "user", content: `السؤال:\n${text}${plan ? `\n\nخطة الحل:\n${plan}` : ""}` },
+      ],
+      { temperature: 0.1 },
+    ).catch(() => "");
+    const checkSys = arabic
+      ? "أنت مدقّق صارم. تحقق من كل رقم و حساب و استنتاج فـ المسودة، أصلح الأخطاء، و أخرج الجواب النهائي منظّم فقط بلا تعليق على المراجعة."
+      : "You are a strict verifier. Check every number and step in the draft, fix errors, and output only the final structured answer.";
+    const final = draft
+      ? await callAI(
+          [
+            { role: "system", content: checkSys },
+            { role: "user", content: `${arabic ? "السؤال" : "Question"}:\n${text}\n\n${arabic ? "مسودة" : "Draft"}:\n${draft}` },
+          ],
+          { temperature: 0 },
+        ).catch(() => "")
+      : "";
+    const content = enforceContract("deep", guardInjection(text, plainMath(final || draft || ""), arabic ? "ar" : "en"), text);
+    if (content) return { content, meta: { mode: "deep" } };
+  }
+
   // ---------- تعديل صورة المستعمل (img2img) ----------
   const photo = options.__photoDataUrl;
   if (photo) {
@@ -339,7 +437,7 @@ async function generate(
       ? await callAIStream(msgs, { temperature: 0.1 }, onDelta)
       : await callAI(msgs, { temperature: 0.1 });
     return {
-      content: guardInjection(text, plainMath(raw), isArabic(text) ? "ar" : "en"),
+      content: enforceContract(service, guardInjection(text, plainMath(raw), isArabic(text) ? "ar" : "en"), text),
       meta: { sources: allResults },
     };
   }
@@ -348,7 +446,7 @@ async function generate(
   const genOpts = { temperature: service === "code" || service === "translate" ? 0.1 : 0.2 };
   const raw = onDelta ? await callAIStream(genMsgs, genOpts, onDelta) : await callAI(genMsgs, genOpts);
   return {
-    content: guardInjection(text, plainMath(raw), isArabic(text) ? "ar" : "en"),
+    content: enforceContract(service, guardInjection(text, plainMath(raw), isArabic(text) ? "ar" : "en"), text),
     meta: options.mode ? { mode: options.mode } : null,
   };
 }
@@ -371,11 +469,14 @@ export async function POST(req: Request) {
 
   const text = (body.message ?? "").trim();
   if (!text) return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
-  if (text.length > 8000) return NextResponse.json({ errorCode: "too_long" }, { status: 400 });
+  const LEN_LIMIT = requested === "doc" ? 200_000 : 8_000;
+  if (text.length > LEN_LIMIT) return NextResponse.json({ errorCode: "too_long" }, { status: 400 });
 
   let service = requested === "auto" ? routeAuto(text) : requested;
   // حتى إلا اختار المستخدم «محادثة»، ما نخلّيوهش يخترع أرقام على حاجة متغيّرة
   if (service === "chat" && needsLiveData(text)) service = "search";
+  // 📄 نص طويل ملصوق ⇒ وضع المستندات تلقائياً (بدل ما يرفضوه أو يقصّوه)
+  if (service === "chat" && isLongDocument(text)) service = "doc";
 
   const options: Record<string, string> = {};
   for (const [k, v] of Object.entries(body.options ?? {})) {

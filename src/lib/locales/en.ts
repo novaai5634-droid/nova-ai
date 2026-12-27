@@ -216,6 +216,26 @@ export const en: Dict = {
       placeholder: "Ask about fitness and health…",
       suggestions: ["15-minute home workout", "Best post-workout meal", "Tips for better sleep"],
     },
+    doc: {
+      name: "Documents",
+      tagline: "Paste a report and ask about it",
+      placeholder: "Paste the long text, then add: question: …",
+      suggestions: [
+        "Paste a contract and ask: what are the terms?",
+        "Paste a lecture and ask: summarize in 7 points",
+        "Paste a financial report and ask: key numbers and risks",
+      ],
+    },
+    deep: {
+      name: "Deep reasoning",
+      tagline: "Step by step with verified math",
+      placeholder: "Ask a complex question…",
+      suggestions: [
+        "Compare two options and recommend one",
+        "Solve a multi-step problem and verify the math",
+        "Analyze a car purchase decision on a budget",
+      ],
+    },
     learn: {
       name: "Learn",
       tagline: "Explain, quiz and study plans",
