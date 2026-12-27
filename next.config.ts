@@ -15,6 +15,8 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  // مكتبات PDF/AI كتقرا من node_modules وقت التشغيل — بلا bundling (pdfjs كيتكسّر ملي كيتجمّع)
+  serverExternalPackages: ["pdf-parse", "pdfjs-dist", "@napi-rs/canvas"],
   async headers() {
     return [
       { source: "/(.*)", headers: securityHeaders },

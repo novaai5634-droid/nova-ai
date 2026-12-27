@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getCurrentUser } from "@/lib/auth";
 import { extractFileText } from "@/lib/file-text";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
@@ -9,6 +10,18 @@ const MAX_BYTES = 18_000_000; // 18 MB
 
 /** POST /api/extract  { name, data(base64) } ⇒ { text, pages, chars, quality } */
 export async function POST(req: Request) {
+  try {
+    return await handle(req);
+  } catch (e) {
+    // حتى إلا وقع شي حاجة غير متوقّعة: نرجّعو JSON، عمرنا ما نخلّيو 500 خاوي
+    return NextResponse.json(
+      { errorCode: "crash", detail: String((e as Error)?.message ?? e).slice(0, 160) },
+      { status: 200 },
+    );
+  }
+}
+
+async function handle(req: Request) {
   const user = await getCurrentUser();
   if (!user) return NextResponse.json({ errorCode: "unauthorized" }, { status: 401 });
 

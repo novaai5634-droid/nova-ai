@@ -3,8 +3,8 @@
  * PDF · DOCX · DOC(جزئي) · PPTX · XLSX · ODS · CSV · TXT · MD · JSON · HTML · RTF ·
  * EPUB · SRT/VTT · الكود (js/ts/py/sql…) · و حتى الأرشيف ZIP (كيتفكّك و كيتقرا).
  */
+import zlib from "node:zlib";
 import JSZip from "jszip";
-import { PDFParse } from "pdf-parse";
 import { normalizePdfText, textQuality } from "./pdf-text";
 
 export type ExtractResult = {
@@ -71,17 +71,115 @@ function oleStrings(buf: Buffer): string {
   return cleanPlainText(joined).slice(0, 300_000);
 }
 
+/** تدفّقات نصية فقط: اللي كيتفكّ ضغطهم و فيهم عمليات نص (BT/Tj/TJ) */
+function pdfTextStreams(buf: Buffer): string[] {
+  const out: string[] = [];
+  const latin = buf.toString("latin1");
+  const re = /stream\r?\n?/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(latin))) {
+    const start = m.index + m[0].length;
+    const end = latin.indexOf("endstream", start);
+    if (end < 0) continue;
+    const chunk = buf.subarray(start, end);
+    let content = "";
+    try {
+      content = zlib.inflateSync(chunk).toString("latin1");
+    } catch {
+      const raw = chunk.toString("latin1");
+      // غير إلا كان نص واضح (بلا ضغط) و فيه عمليات نص
+      content = /\bT[Jj]\b/.test(raw) ? raw : "";
+    }
+    if (content && /\bBT\b/.test(content)) out.push(content);
+    re.lastIndex = end;
+  }
+  return out;
+}
+
+function decodePdfString(raw: string): string {
+  return raw.replace(/\\([nrtbf()\\]|[0-7]{1,3})/g, (_m, g: string) => {
+    if (/^[0-7]+$/.test(g)) return String.fromCharCode(parseInt(g, 8));
+    const map: Record<string, string> = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f", "(": "(", ")": ")", "\\": "\\" };
+    return map[g] ?? g;
+  });
+}
+
+const JUNK = /[\u0000-\u0008\u000b\u000e-\u001f\ufffd]/g;
+
+/** بايتات latin1 العالية (0x80–0xFF) = دليل على ضجيج ثنائي ماشي نص */
+function looksLikeGarbage(text: string): boolean {
+  if (text.length < 40) return false;
+  let junk = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if ((c >= 0x80 && c <= 0xff) || c === 0xfffd) junk++;
+  }
+  return junk / text.length > 0.12;
+}
+
+/** محرك احتياطي بلا أي مكتبة: Flate + عمليات Tj/TJ (كنستعملوه غير إلا فشل الأساسي) */
+export function builtinPdfText(buf: Buffer): { text: string; pages: number } {
+  const out: string[] = [];
+  for (const stream of pdfTextStreams(buf)) {
+    const token = /\((?:\\.|[^\\()])*\)|\bT[dD*]\b|\bET\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = token.exec(stream))) {
+      const t = m[0];
+      if (t.startsWith("(")) {
+        const piece = decodePdfString(t.slice(1, -1));
+        const junk = (piece.match(JUNK) ?? []).length;
+        if (piece.trim() && junk / Math.max(piece.length, 1) < 0.25) out.push(piece);
+      } else {
+        out.push("\n");
+      }
+    }
+    out.push("\n");
+  }
+  const pages = (buf.toString("latin1").match(/\/Type\s*\/Page[^s]/g) ?? []).length;
+  return { text: cleanPlainText(out.join("")), pages };
+}
+
+/**
+ * PDF: المحرك الأساسي (pdf-parse) كيتحمّل ديناميكياً — إلا فشل (نسخة Node ولا bundling)
+ * كيمشي مباشرة للمحرك الاحتياطي، و عمرو ما كيرمي exception.
+ */
 async function pdfExtract(buf: Buffer): Promise<ExtractResult> {
-  const parser = new PDFParse({ data: new Uint8Array(buf) });
-  const res = await parser.getText();
-  await parser.destroy?.();
-  const text = normalizePdfText(res?.text ?? "");
+  let engine = "builtin";
+  let note: string | undefined;
+  try {
+    if (process.env.NOVA_NO_PDFPARSE !== "1") {
+      const mod: any = await import(/* webpackIgnore: false */ "pdf-parse");
+      const Ctor = mod?.PDFParse ?? mod?.default?.PDFParse ?? mod?.default;
+      if (typeof Ctor === "function") {
+        const parser = new Ctor({ data: new Uint8Array(buf) });
+        const res = await parser.getText();
+        await parser.destroy?.();
+        const t = normalizePdfText(res?.text ?? "");
+        if (t.length > 40) {
+          return { text: t, kind: "pdf", pages: res?.total ?? 0, chars: t.length, quality: textQuality(t), note: "engine=pdf-parse" };
+        }
+        note = "engine=pdf-parse (نص قليل)";
+      } else {
+        note = "engine=pdf-parse غير متاح";
+      }
+    }
+  } catch (err) {
+    note = `pdf-parse فشل: ${String((err as Error)?.message ?? err).slice(0, 70)}`;
+  }
+  const fb = builtinPdfText(buf);
+  let t = normalizePdfText(fb.text);
+  if (t.length < 200 || looksLikeGarbage(t)) {
+    const ole = normalizePdfText(oleStrings(buf));
+    if (ole.length > t.length && !looksLikeGarbage(ole)) t = ole;
+    else if (looksLikeGarbage(t)) t = "";
+  }
   return {
-    text,
+    text: t,
     kind: "pdf",
-    pages: res?.total ?? 0,
-    chars: text.length,
-    quality: textQuality(text),
+    pages: fb.pages,
+    chars: t.length,
+    quality: textQuality(t),
+    note: t ? `engine=${engine}${note ? ` · ${note}` : ""}` : "PDF بلا طبقة نص (ممسوح/تصاور) — ما نقدرش نقراه بلا OCR.",
   };
 }
 
@@ -188,12 +286,7 @@ export async function extractFileText(name: string, buf: Buffer): Promise<Extrac
 
   // 1) PDF
   if (e === "pdf" || isPdfMagic) {
-    try {
-      return await pdfExtract(buf);
-    } catch (err) {
-      const t = oleStrings(buf);
-      return { text: t, kind: "pdf", chars: t.length, quality: textQuality(t), note: `PDF معقّد: ${String((err as Error)?.message ?? "").slice(0, 60)}` };
-    }
+    return await pdfExtract(buf); // عمرها ما كترمي exception (عندها محرك احتياطي)
   }
 
   // 2) الصيغ المبنية على ZIP
