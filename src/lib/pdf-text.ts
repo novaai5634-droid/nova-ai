@@ -43,11 +43,24 @@ export function looksReversed(line: string): boolean {
 
 /** عكس سطر (كلمات + حروف) */
 export function reverseLine(line: string): string {
-  return line
+  // الأرقام: خاصنا نعرفو واش هي معكوسة أصلاً ولا لا (كل PDF وطباعتو)
+  const runs = line.match(/\d{3,4}/g) ?? [];
+  const plausible = (x: number) => x >= 1200 && x <= 2035;
+  const bad = runs.filter((d) => !plausible(Number(d))).length;
+  const good = runs.length - bad;
+  const digitsWereReversed = bad > good; // مثال: 5151 ⇒ 1515
+
+  const out = line
     .split(/\s+/)
     .reverse()
     .map((w) => [...w].reverse().join(""))
     .join(" ");
+
+  // إلا كانت الأرقام كانت صحيحة قبل العكس ⇒ كنرجعوها لترتيبها (1571 بدل 1751)
+  if (runs.length && !digitsWereReversed) {
+    return out.replace(/\d{3,4}/g, (d) => [...d].reverse().join(""));
+  }
+  return out;
 }
 
 /** تصحيح الأرقام المقلوبة: 5151 ⇒ 1515 (غير إلا كانت النتيجة سنة معقولة) */
