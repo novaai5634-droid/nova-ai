@@ -145,6 +145,7 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
   const [open, setOpen] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [readingFile, setReadingFile] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
 
   useEffect(() => {
     const ta = taRef.current;
@@ -170,13 +171,37 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
     const files = e.target.files;
     if (!files || files.length === 0) return;
     setReadingFile(true);
+    setAttachError(null);
+    const problems: string[] = [];
     try {
       const added: Attachment[] = [];
       for (let i = 0; i < files.length; i++) {
-        const att = await extractFile(files[i]);
-        added.push(att);
+        const file = files[i]!;
+        // 📱 الهواتف كتعطي type خاوي بزاف من المرات ⇒ كنعرفو النوع من الامتداد
+        if (!file.type) {
+          const ext = (file.name.split(".").pop() ?? "").toLowerCase();
+          const guess: Record<string, string> = {
+            pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+            webp: "image/webp", gif: "image/gif", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            txt: "text/plain", csv: "text/csv", md: "text/markdown",
+          };
+          if (guess[ext]) Object.defineProperty(file, "type", { value: guess[ext] });
+        }
+        // ⛔ السقف ديال السيرفر 18MB — نقولوها قبل ما نبعثو
+        if (file.size > 18_000_000) {
+          problems.push(`${file.name}: كبير بزاف (${Math.round(file.size / 1_000_000)}MB، السقف 18MB)`);
+          continue;
+        }
+        try {
+          added.push(await extractFile(file));
+        } catch {
+          problems.push(`${file.name}: ما قدرناش نقراوه`);
+        }
       }
-      setAttachments((prev) => [...prev, ...added].slice(0, 5));
+      if (added.length) setAttachments((prev) => [...prev, ...added].slice(0, 5));
+      if (problems.length) setAttachError(problems.join(" · "));
     } finally {
       setReadingFile(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -201,14 +226,32 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
   return (
     <div className="relative rounded-2xl md:rounded-3xl border border-slate-200/90 dark:border-white/[0.09] bg-white/90 dark:bg-[#0f121e]/85 p-2.5 md:p-3 shadow-xl shadow-slate-900/5 dark:shadow-2xl dark:shadow-black/60 backdrop-blur-xl transition-all duration-200 focus-within:border-violet-500/70 focus-within:ring-2 focus-within:ring-violet-500/20">
       {/* Hidden file input */}
+      {/* 📎 input: مخبّي بـ (opacity/1px) ماشي display:none — حيت الهواتف كترفض تفتح display:none */}
       <input
+        id="nova-file-input"
         type="file"
         ref={fileInputRef}
         onChange={handleFileChange}
         multiple
-        accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.rtf,.txt,.md,.json,.csv,.tsv,.xml,.yaml,.yml,.html,.epub,.zip,.srt,.vtt,.log,.ini,.js,.mjs,.ts,.tsx,.jsx,.py,.java,.c,.cpp,.cs,.go,.rs,.rb,.php,.sql,.sh,.ipynb,.jpg,.jpeg,.png,.webp,.gif"
-        className="hidden"
+        className="pointer-events-none absolute h-px w-px overflow-hidden opacity-0"
+        tabIndex={-1}
+        aria-hidden="true"
       />
+
+      {/* مؤشر القراءة (كيبان حتى بلا مرفقات) */}
+      {readingFile && (
+        <div className="mb-2 flex items-center gap-2 rounded-lg border border-violet-500/20 bg-violet-500/5 px-2.5 py-1.5 text-xs font-medium text-violet-700 dark:text-violet-300">
+          <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-violet-500 border-t-transparent" />
+          جارٍ قراءة الملف…
+        </div>
+      )}
+      {attachError && (
+        <div className="mb-2 flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300">
+          <span>⚠️</span>
+          <span className="flex-1">{attachError}</span>
+          <button type="button" onClick={() => setAttachError(null)} className="cursor-pointer opacity-70 hover:opacity-100">✕</button>
+        </div>
+      )}
 
       {/* Attached Files Chips Bar */}
       {attachments.length > 0 && (
@@ -231,7 +274,6 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
               </button>
             </div>
           ))}
-          {readingFile && <span className="text-xs text-slate-400 animate-pulse">جارٍ قراءة الملف…</span>}
         </div>
       )}
 
@@ -351,15 +393,19 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
             )}
           </div>
 
-          {/* Paperclip File Upload Button */}
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            title="إرفاق ملف أو كود أو مستند (PDF / TXT / Code)"
+          {/* Paperclip File Upload Button — label أصلية (أوثق من click() فـ الهواتف) */}
+          <label
+            htmlFor="nova-file-input"
+            role="button"
+            tabIndex={0}
+            title="إرفاق ملف أو صورة أو مستند"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") fileInputRef.current?.click();
+            }}
             className="flex items-center gap-1 rounded-xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50/80 dark:bg-white/[0.04] p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.08] hover:text-violet-500 transition cursor-pointer shadow-xs"
           >
             <PaperclipIcon className="w-4 h-4" />
-          </button>
+          </label>
         </div>
 
         {/* Right side: hint & submit */}
