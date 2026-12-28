@@ -769,7 +769,7 @@ function Workspace({
             </div>
 
             {/* Bottom Floating Composer in Conversation */}
-            <div className="border-t border-slate-200/80 dark:border-white/[0.06] bg-white/70 dark:bg-[#08090e]/70 px-4 pb-4 pt-2.5 backdrop-blur-2xl">
+            <div className="border-t border-slate-200/60 dark:border-white/[0.05] bg-white/80 dark:bg-[#08090e]/80 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 backdrop-blur-2xl">
               <div className="mx-auto w-full max-w-3xl">
                 <Composer
                   value={input}
