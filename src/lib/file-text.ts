@@ -8,7 +8,7 @@ import { join as pathJoin } from "node:path";
 import { pathToFileURL } from "node:url";
 import JSZip from "jszip";
 import { normalizePdfText, textQuality } from "./pdf-text";
-import { nativePdfText } from "./pdf-native";
+import { nativePdfText, pdfHasTextLayer } from "./pdf-native";
 
 export type ExtractResult = {
   text: string;
@@ -20,7 +20,7 @@ export type ExtractResult = {
 };
 
 const TEXT_EXT = new Set([
-  "txt", "md", "markdown", "json", "jsonl", "csv", "tsv", "log", "xml", "yaml", "yml", "ini", "conf", "env",
+  "txt", "md", "markdown", "json", "jsonl", "ndjson", "json5", "csv", "tsv", "log", "xml", "yaml", "yml", "ini", "conf", "env",
   "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "java", "c", "cpp", "cs", "go", "rs", "rb", "php", "swift", "kt",
   "sql", "sh", "bash", "ps1", "html", "htm", "css", "scss", "srt", "vtt", "tex", "r", "m", "ipynb",
 ]);
@@ -53,8 +53,8 @@ export function cleanPlainText(raw: string): string {
 function xmlToText(xml: string): string {
   return cleanPlainText(
     xml
-      .replace(/<w:p[ >]/g, "\n<w:p ")
-      .replace(/<a:p>/g, "\n")
+      .replace(/<w:p(?=[ >])/g, "\n<w:p")
+      .replace(/<a:p(?=[ >])/g, "\n<a:p")
       .replace(/<\/w:p>/g, "\n")
       .replace(/<w:tab\/>/g, "\t")
       .replace(/<w:br\/>/g, "\n"),
@@ -210,6 +210,17 @@ async function pdfParseExtract(buf: Buffer): Promise<{ text: string; pages: numb
  */
 async function pdfExtract(buf: Buffer): Promise<ExtractResult> {
   const diag: string[] = [];
+  // صورة ممسوحة بلا طبقة نص ⇒ نقولوها بصراحة بدل ما نخترعو نص
+  if (!pdfHasTextLayer(buf)) {
+    return {
+      text: "",
+      kind: "pdf",
+      pages: 0,
+      chars: 0,
+      quality: 0,
+      note: "PDF بلا طبقة نص (ممسوح/تصاور) — محتاج OCR، ما نخترعش المحتوى.",
+    };
+  }
   const nativeEngine = async (b: Buffer) => {
     const r = nativePdfText(b);
     return { text: r.text, pages: r.pages, note: "engine=native" };
@@ -232,6 +243,9 @@ async function pdfExtract(buf: Buffer): Promise<ExtractResult> {
   }
   const fb = builtinPdfText(buf);
   let t = normalizePdfText(fb.text);
+  // بلا طبقة نص (ممسوح): ضجيج بايتات ماشي كلمات
+  const wordish = (t.match(/[A-Za-z\u0600-\u06FF]{2,}/g) ?? []).length;
+  if (t.length && wordish < 5) t = "";
   if (t.length < 200 || looksLikeGarbage(t)) {
     const ole = normalizePdfText(oleStrings(buf));
     if (ole.length > t.length && !looksLikeGarbage(ole)) t = ole;
@@ -255,7 +269,10 @@ async function zipExtract(buf: Buffer, name: string): Promise<ExtractResult> {
     if (files.some((f) => f === "word/document.xml")) return "docx";
     if (files.some((f) => f.startsWith("ppt/slides/slide"))) return "pptx";
     if (files.some((f) => f === "xl/workbook.xml")) return "xlsx";
-    if (files.some((f) => f === "content.xml" && f.endsWith("content.xml"))) return "ods";
+    if (files.some((f) => f === "content.xml")) {
+      // نعرفو النوع من mimetype (odt/ods/odp)
+      return "odf";
+    }
     if (files.some((f) => f === "mimetype" || f.includes(".xhtml") || f.includes(".opf"))) return "epub";
     return "zip";
   })();
@@ -308,10 +325,27 @@ async function zipExtract(buf: Buffer, name: string): Promise<ExtractResult> {
     return { text, kind: "xlsx", pages: sheets.length, chars: text.length, quality: textQuality(text) };
   }
 
-  if (kindOf === "ods") {
+  if (kindOf === "odf") {
+    const mtEntry = zip.file("mimetype");
+    const mt = mtEntry ? await mtEntry.async("string") : "";
+    const kind = mt.includes("spreadsheet")
+      ? "ods"
+      : mt.includes("presentation")
+        ? "odp"
+        : name.toLowerCase().endsWith(".ods")
+          ? "ods"
+          : name.toLowerCase().endsWith(".odp")
+            ? "odp"
+            : "odt";
     const xml = await zip.file("content.xml")!.async("string");
-    const text = cleanPlainText(xml.replace(/<text:p[ >]/g, "\n<text:p ").replace(/<table:table-row/g, "\n<table:table-row"));
-    return { text, kind: "ods", chars: text.length, quality: textQuality(text) };
+    const step = xml
+      .replace(/<text:[ph](?=[ >\/])/g, "\n<text:p")
+      .replace(/<table:table-cell(?=[ >\/])/g, " | <table:table-cell")
+      .replace(/<table:table-row(?=[ >\/])/g, "\n<table:table-row")
+      .replace(/<draw:page(?=[ >\/])/g, "\n§صفحة§<draw:page");
+    const text = cleanPlainText(step);
+    const pages = kind === "odp" ? (xml.match(/<draw:page(?=[ >\/])/g) ?? []).length : 0;
+    return { text, kind, pages, chars: text.length, quality: textQuality(text) };
   }
 
   if (kindOf === "epub") {
@@ -342,8 +376,36 @@ async function zipExtract(buf: Buffer, name: string): Promise<ExtractResult> {
 }
 
 /** الدالة الرئيسية */
+/** كشف الترميز: UTF-16 (BOM ولا أصفار متبادلة) / UTF-8 */
+function decodeText(buf: Buffer): string {
+  if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString("utf16le");
+  if (buf.length > 3 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.from(buf.subarray(2));
+    swapped.swap16();
+    return swapped.toString("utf16le");
+  }
+  // بلا BOM: إلا كان نص الملف أصفار فـ المواضع الفردية ⇒ UTF-16LE
+  const probe = buf.subarray(0, Math.min(4000, buf.length));
+  let zerosOdd = 0;
+  for (let i = 1; i < probe.length; i += 2) if (probe[i] === 0) zerosOdd++;
+  if (probe.length > 20 && zerosOdd / (probe.length / 2) > 0.6) return probe.toString("utf16le");
+  return buf.toString("utf8");
+}
+
 export async function extractFileText(name: string, buf: Buffer): Promise<ExtractResult> {
   const e = ext(name);
+  // RTF: كيتعرّف عليه بالسحر، حتى إلا كان امتدادو .doc
+  if (buf.subarray(0, 5).toString("latin1") === "{\\rtf") {
+    const raw = decodeText(buf);
+    const t = cleanPlainText(
+      raw
+        .replace(/\\'([0-9a-f]{2})/gi, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
+        .replace(/\\u(-?\d+)\??/g, (_m, d: string) => String.fromCharCode(((Number(d) + 65536) % 65536)))
+        .replace(/\\[a-z]+-?\d* ?/gi, " ")
+        .replace(/[{}]/g, " "),
+    );
+    return { text: t, kind: "rtf", chars: t.length, quality: textQuality(t) };
+  }
   const isPdfMagic = buf.subarray(0, 4).toString("latin1") === "%PDF";
   const isZip = ZIP_MAGIC.every((b, i) => buf[i] === b);
   const isOle = OLE_MAGIC.every((b, i) => buf[i] === b);
@@ -365,7 +427,7 @@ export async function extractFileText(name: string, buf: Buffer): Promise<Extrac
 
   // 3) نصوص عادية / كود / CSV / HTML / RTF
   if (TEXT_EXT.has(e) || e === "rtf" || e === "") {
-    const raw = buf.toString("utf8");
+    const raw = decodeText(buf);
     if (e === "rtf") {
       const t = cleanPlainText(
         raw
@@ -393,9 +455,11 @@ export async function extractFileText(name: string, buf: Buffer): Promise<Extrac
   }
 
   // 5) احتياط: نحاول UTF-8، و إلا كان نص مقروء نستعملوه
-  const raw = buf.toString("utf8");
-  const printable = (raw.match(/[\p{L}\p{N}\s.,;:!?()\-]/gu) ?? []).length / Math.max(1, raw.length);
-  if (printable > 0.85) {
+  const raw = decodeText(buf);
+  const printable =
+    (raw.match(/[\p{L}\p{N}\s.,;:!?()\-\[\]{}"'@#$%&*+=<>\/\\|_~`]/gu) ?? []).length /
+    Math.max(1, raw.length);
+  if (printable > 0.7) {
     const t = cleanPlainText(raw);
     return { text: t, kind: "text", chars: t.length, quality: textQuality(t) };
   }

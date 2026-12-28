@@ -32,6 +32,61 @@ function inflateAny(b: Buffer): Buffer | null {
   }
 }
 
+
+/** ASCII85 decode (كيتستعملو بزاف المولّدات: reportlab…) */
+function ascii85(buf: Buffer): Buffer {
+  const src = buf.toString("latin1").replace(/\s+/g, "").replace(/^<~/, "");
+  const end = src.indexOf("~>");
+  const body = end >= 0 ? src.slice(0, end) : src;
+  const out: number[] = [];
+  let group: number[] = [];
+  for (const ch of body) {
+    if (ch === "z" && group.length === 0) {
+      out.push(0, 0, 0, 0);
+      continue;
+    }
+    const v = ch.charCodeAt(0) - 33;
+    if (v < 0 || v > 84) continue;
+    group.push(v);
+    if (group.length === 5) {
+      let n = 0;
+      for (const g of group) n = n * 85 + g;
+      out.push((n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff);
+      group = [];
+    }
+  }
+  if (group.length > 1) {
+    const pad = 5 - group.length;
+    let n = 0;
+    for (const g of [...group, ...Array(pad).fill(84)]) n = n * 85 + g;
+    const bytes = [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+    out.push(...bytes.slice(0, 4 - pad));
+  }
+  return Buffer.from(out);
+}
+
+function asciiHex(buf: Buffer): Buffer {
+  const hex = buf.toString("latin1").replace(/[^0-9A-Fa-f]/g, "");
+  const out: number[] = [];
+  for (let i = 0; i + 1 < hex.length; i += 2) out.push(parseInt(hex.slice(i, i + 2), 16));
+  return Buffer.from(out);
+}
+
+/** كيدير كل الفلاتر اللي فـ /Filter بالترتيب */
+export function decodeStream(data: Buffer, dict: string): Buffer {
+  const f = /\/Filter\s*(\[[^\]]*\]|\/[A-Za-z0-9]+)/.exec(dict)?.[1] ?? "";
+  const names = [...f.matchAll(/\/([A-Za-z0-9]+)/g)].map((m) => m[1]!);
+  let out = data;
+  for (const n of names.length ? names : ["FlateDecode"]) {
+    if (n === "FlateDecode" || n === "Fl") out = inflateAny(out) ?? out;
+    else if (n === "ASCII85Decode" || n === "A85") out = ascii85(out);
+    else if (n === "ASCIIHexDecode" || n === "AHx") out = asciiHex(out);
+    else if (n === "Crypt") continue;
+    else break;
+  }
+  return out;
+}
+
 /** كل الكائنات: العادية + اللي معبوطين داخل /ObjStm */
 export function readObjects(buf: Buffer): Map<number, PdfObj> {
   const objs = new Map<number, PdfObj>();
@@ -58,7 +113,7 @@ export function readObjects(buf: Buffer): Map<number, PdfObj> {
   // ObjStm: كائنات مضغوطة داخل تدفّق
   for (const o of Array.from(objs.values())) {
     if (!/\/Type\s*\/ObjStm/.test(o.dict) || !o.stream) continue;
-    const data = inflateAny(o.stream) ?? o.stream;
+    const data = decodeStream(o.stream, o.dict);
     const head = data.toString("latin1");
     const nMatch = /\/N\s+(\d+)/.exec(o.dict);
     const firstMatch = /\/First\s+(\d+)/.exec(o.dict);
@@ -162,7 +217,7 @@ function readFont(objs: Map<number, PdfObj>, num: number | null): Font | null {
   if (tuNum != null) {
     const tu = objs.get(tuNum);
     if (tu?.stream) {
-      const data = inflateAny(tu.stream) ?? tu.stream;
+      const data = decodeStream(tu.stream, tu.dict);
       cmap = parseCMap(data.toString("latin1"));
       if (cmap.size === 0) cmap = null;
     }
@@ -228,6 +283,15 @@ function hexToBytes(hex: string): number[] {
 const TOKEN_RE =
   /\/([A-Za-z0-9#_.+-]+)|\[((?:[^\[\]\\]|\\.)*)\]|\((?:\\[\s\S]|[^\\()])*\)|<([0-9A-Fa-f\s]*)>|(-?\d*\.?\d+)|([A-Za-z'"*]+)/g;
 
+/** واش هاد القطعة نص معقول (ماشي بايتات صورة/ضجيج) */
+function plausiblePiece(piece: string): boolean {
+  const t = piece.trim();
+  if (!t) return false;
+  if (t.length < 1) return false;
+  const good = (t.match(/[\p{L}\p{N}\s.,:;!?()\-'"·«»%\/\u060C\u061B]/gu) ?? []).length;
+  return good / t.length >= 0.6;
+}
+
 function extractFromContent(
   content: string,
   fonts: Map<string, Font>,
@@ -235,6 +299,7 @@ function extractFromContent(
 ): string {
   const out: string[] = [];
   let current: Font | null = fallbackFont;
+  let inText = true; // إلا ما كانش BT/ET أصلاً كنقبلو كلشي
   const stack: string[] = [];
   TOKEN_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
@@ -252,16 +317,27 @@ function extractFromContent(
         else if (item.startsWith("<")) piece += decodeStringBytes(hexToBytes(item.slice(1, -1)), current);
         else if (Number(item) < -220 && piece && !piece.endsWith(" ")) piece += " ";
       }
-      out.push(piece);
+      if (inText && plausiblePiece(piece)) out.push(piece);
+      stack.length = 0;
+    } else if (tok.startsWith("(")) {
+      // سلسلة عادية (…): Tj / ' / "
+      const piece = decodeStringBytes(unescapeLiteral(tok.slice(1, -1)), current);
+      if (inText && plausiblePiece(piece)) out.push(piece);
       stack.length = 0;
     } else if (hex !== undefined && tok.startsWith("<")) {
-      out.push(decodeStringBytes(hexToBytes(hex), current));
+      const piece = decodeStringBytes(hexToBytes(hex), current);
+      if (inText && plausiblePiece(piece)) out.push(piece);
       stack.length = 0;
     } else if (num !== undefined) {
       stack.push(num);
       if (stack.length > 6) stack.shift();
     } else if (op) {
-      if (op === "Tf") {
+      if (op === "BT") inText = true;
+      else if (op === "ET") {
+        inText = false;
+        out.push(" ");
+      }
+      else if (op === "Tf") {
         const fontName = [...stack].reverse().find((s) => s.startsWith("/"));
         if (fontName) current = fonts.get(fontName.slice(1)) ?? fallbackFont;
       } else if (op === "Tj") {
@@ -273,14 +349,25 @@ function extractFromContent(
         out.push(" ");
       } else if (op === "T*" || op === "'" || op === '"') {
         out.push("\n");
-      } else if (op === "ET") {
-        // بزاف PDF كيكتب كلمة بكلمة (BT…ET لكل كلمة) ⇒ ET مسافة ماشي سطر جديد
-        out.push(" ");
       }
       stack.length = 0;
     }
   }
   return out.join("");
+}
+
+/** واش الـPDF فيه طبقة نص أصلاً (BT + Tj/TJ فـ شي content stream)؟ */
+export function pdfHasTextLayer(buf: Buffer): boolean {
+  const objs = readObjects(buf);
+  for (const o of objs.values()) {
+    if (!o.stream) continue;
+    if (!/\/Contents|\/Length/.test(o.dict) && !o.dict.includes("<<")) continue;
+    let data = o.stream;
+    if (!/\bBT\b/.test(data.subarray(0, 200).toString("latin1"))) data = decodeStream(o.stream, o.dict);
+    const head = data.subarray(0, 4000).toString("latin1");
+    if (/\bBT\b/.test(head) && /\bT[jJ]\b/.test(head)) return true;
+  }
+  return false;
 }
 
 /** استخراج النص من PDF بلا أي مكتبة. كيرجع نص خام (بلا تنضيف). */
@@ -298,7 +385,18 @@ export function nativePdfText(buf: Buffer): { text: string; pages: number } {
     let fontBlock = "";
     const fontDir = /\/Font\s+(\d+)\s+\d+\s+R/.exec(resDict);
     if (fontDir) {
-      fontBlock = objs.get(Number(fontDir[1]))?.dict ?? "";
+      const direct = objs.get(Number(fontDir[1]))?.dict ?? "";
+      // واش هادي خريطة أسماء (/F1 5 0 R) ولا فونت مباشر (فيه /BaseFont)؟
+      if (/\/BaseFont|\/Subtype\s*\/(Type1|TrueType|Type0|CIDFont)/.test(direct)) {
+        const f = readFont(objs, Number(fontDir[1]));
+        if (f) {
+          const nm = /\/Name\s*\/([A-Za-z0-9#_.+-]+)/.exec(direct)?.[1];
+          fonts.set(nm ?? "F1", f);
+        }
+        fontBlock = "";
+      } else {
+        fontBlock = direct;
+      }
     } else {
       const inlineAt = resDict.search(/\/Font\s*<</);
       if (inlineAt >= 0) {
@@ -326,7 +424,7 @@ export function nativePdfText(buf: Buffer): { text: string; pages: number } {
     for (const n of nums) {
       const o = objs.get(n);
       if (!o?.stream) continue;
-      const data = inflateAny(o.stream) ?? o.stream;
+      const data = decodeStream(o.stream, o.dict);
       contents += data.toString("latin1") + "\n";
     }
     if (!contents) continue;

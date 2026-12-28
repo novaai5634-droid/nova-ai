@@ -80,7 +80,7 @@ export function normalizePdfText(raw: string): string {
   const lines = src.split("\n").map((line) => {
     const fixed = fixArabicLetters(line).trim();
     const reversed = looksReversed(fixed) ? reverseLine(fixed) : fixed;
-    return fixReversedNumbers(reversed);
+    return reversed; // الأرقام كيتعالجو فـ reverseLine (حسب طباعة كل ملف)
   });
   return lines
     .join("\n")
