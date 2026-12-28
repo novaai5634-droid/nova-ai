@@ -8,6 +8,7 @@ import { join as pathJoin } from "node:path";
 import { pathToFileURL } from "node:url";
 import JSZip from "jszip";
 import { normalizePdfText, textQuality } from "./pdf-text";
+import { nativePdfText } from "./pdf-native";
 
 export type ExtractResult = {
   text: string;
@@ -209,9 +210,14 @@ async function pdfParseExtract(buf: Buffer): Promise<{ text: string; pages: numb
  */
 async function pdfExtract(buf: Buffer): Promise<ExtractResult> {
   const diag: string[] = [];
+  const nativeEngine = async (b: Buffer) => {
+    const r = nativePdfText(b);
+    return { text: r.text, pages: r.pages, note: "engine=native" };
+  };
   for (const [name, fn] of [
     ["pdfjs", pdfjsExtract],
     ["pdf-parse", pdfParseExtract],
+    ["native", nativeEngine],
   ] as const) {
     try {
       const r = await fn(buf);
