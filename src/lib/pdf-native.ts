@@ -283,13 +283,61 @@ function hexToBytes(hex: string): number[] {
 const TOKEN_RE =
   /\/([A-Za-z0-9#_.+-]+)|\[((?:[^\[\]\\]|\\.)*)\]|\((?:\\[\s\S]|[^\\()])*\)|<([0-9A-Fa-f\s]*)>|(-?\d*\.?\d+)|([A-Za-z'"*]+)/g;
 
+/** كيحيد الصور المدمجة (BI … ID <bytes> EI) — كيقلب على EI اللي محاطة بمسافات */
+function stripInlineImages(src: string): string {
+  let out = "";
+  let i = 0;
+  const eiRe = /\sEI(?=\s|$)/g;
+  while (i < src.length) {
+    const bi = src.indexOf("BI", i);
+    if (bi < 0) {
+      out += src.slice(i);
+      break;
+    }
+    const before = bi === 0 ? " " : src[bi - 1]!;
+    if (!/\s/.test(before)) {
+      out += src.slice(i, bi + 2);
+      i = bi + 2;
+      continue;
+    }
+    const idIdx = src.indexOf("ID", bi);
+    if (idIdx < 0 || idIdx - bi > 400) {
+      out += src.slice(i, bi + 2);
+      i = bi + 2;
+      continue;
+    }
+    const dataStart = idIdx + 3;
+    eiRe.lastIndex = dataStart;
+    const mm = eiRe.exec(src);
+    const fallback = src.indexOf("EI", dataStart);
+    const ei = mm ? mm.index + 1 : fallback;
+    out += src.slice(i, bi);
+    i = ei < 0 ? src.length : ei + 2;
+  }
+  return out;
+}
+
+/** كيحيد السطور اللي هي ضجيج بايتات (ماشي نص) */
+export function dropGarbageLines(text: string): string {
+  const keep: string[] = [];
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    const good = (t.match(/[\p{L}\p{N}\s.,:;!?()\-'"·«»%\/\u060C\u061B]/gu) ?? []).length;
+    const words = (t.match(/[\p{L}\u0600-\u06FF]{2,}/gu) ?? []).length;
+    if (good / t.length >= 0.8 && words >= 1) keep.push(line);
+  }
+  return keep.join("\n");
+}
+
 /** واش هاد القطعة نص معقول (ماشي بايتات صورة/ضجيج) */
 function plausiblePiece(piece: string): boolean {
   const t = piece.trim();
   if (!t) return false;
   if (t.length < 1) return false;
+  if (t.length > 400 && !/\s/.test(t)) return false; // سلسلة طويلة بلا مسافات = بايتات
   const good = (t.match(/[\p{L}\p{N}\s.,:;!?()\-'"·«»%\/\u060C\u061B]/gu) ?? []).length;
-  return good / t.length >= 0.6;
+  return good / t.length >= 0.8;
 }
 
 function extractFromContent(
@@ -425,11 +473,11 @@ export function nativePdfText(buf: Buffer): { text: string; pages: number } {
       const o = objs.get(n);
       if (!o?.stream) continue;
       const data = decodeStream(o.stream, o.dict);
-      contents += data.toString("latin1") + "\n";
+      contents += stripInlineImages(data.toString("latin1")) + "\n";
     }
     if (!contents) continue;
     chunks.push(extractFromContent(contents, fonts, fallback));
   }
 
-  return { text: chunks.join("\n\n"), pages: pageObjs.length };
+  return { text: dropGarbageLines(chunks.join("\n\n")), pages: pageObjs.length };
 }
