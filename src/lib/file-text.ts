@@ -5,6 +5,7 @@
  */
 import zlib from "node:zlib";
 import { join as pathJoin } from "node:path";
+import { pathToFileURL } from "node:url";
 import JSZip from "jszip";
 import { normalizePdfText, textQuality } from "./pdf-text";
 
@@ -142,10 +143,25 @@ export function builtinPdfText(buf: Buffer): { text: string; pages: number } {
 
 /** محرك PDF #1: pdfjs-dist مباشرة (بلا canvas) — أحسن جودة و كيفهم العربي */
 async function pdfjsExtract(buf: Buffer): Promise<{ text: string; pages: number; note: string }> {
-  const m: any = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const base =
+    process.env.NOVA_PDFJS_ASSETS || pathJoin(process.cwd(), "node_modules", "pdfjs-dist");
+  // تحميل بمسار مطلق (الحزمة external) — باش ما يتكسّرش التجميع
+  const entry = pathJoin(base, "legacy", "build", "pdf.mjs");
+  let m: any;
+  try {
+    m = await import(pathToFileURL(entry).href);
+  } catch {
+    m = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  }
   const pdfjs = m?.getDocument ? m : (m?.default ?? m);
   if (typeof pdfjs?.getDocument !== "function") throw new Error("pdfjs غير متاح");
-  const base = pathJoin(process.cwd(), "node_modules", "pdfjs-dist");
+  try {
+    pdfjs.GlobalWorkerOptions.workerSrc = pathToFileURL(
+      pathJoin(base, "legacy", "build", "pdf.worker.mjs"),
+    ).href;
+  } catch {
+    /* كيخدم fake worker */
+  }
   const doc = await pdfjs.getDocument({
     data: new Uint8Array(buf),
     cMapUrl: `${pathJoin(base, "cmaps")}/`,

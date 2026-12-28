@@ -16,12 +16,12 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   poweredByHeader: false,
   // مكتبات PDF/AI كتقرا من node_modules وقت التشغيل — بلا bundling (pdfjs كيتكسّر ملي كيتجمّع)
-  serverExternalPackages: ["pdf-parse", "pdfjs-dist", "@napi-rs/canvas"],
+  serverExternalPackages: ["pdfjs-dist", "@napi-rs/canvas", "pdf-parse"],
   // ملفات pdfjs الضرورية (خرائط الحروف العربية cmaps + الخطوط القياسية) خاصها تكون فـ الـ lambda
   outputFileTracingIncludes: {
     "/api/extract": [
-      "./node_modules/pdfjs-dist/cmaps/**/*",
-      "./node_modules/pdfjs-dist/standard_fonts/**/*",
+      "./node_modules/pdfjs-dist/**/*",
+      "./node_modules/@napi-rs/canvas/**/*",
     ],
   },
   async headers() {
