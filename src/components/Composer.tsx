@@ -89,6 +89,62 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+const CHUNK_BYTES = 2_500_000;   // 2.5MB فـ كل طلب (تحت سقف Vercel)
+const MAX_FILE_BYTES = 50_000_000; // 50MB
+
+/** شريحة من الملف ⇒ base64 (بلا data:) */
+async function sliceToBase64(file: File, start: number, end: number): Promise<string> {
+  const buf = await file.slice(start, end).arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+/** كيبني محتوى المرفق من جواب /api/extract */
+function contentFromExtract(file: File, j: { text?: string; kind?: string; pages?: number; chars?: number; note?: string; errorCode?: string }): string {
+  if (j.text && j.text.length > 5) {
+    const meta = `${j.kind ?? "ملف"}${j.pages ? ` · ${j.pages} صفحة` : ""}${j.chars ? ` · ${j.chars} حرف` : ""}`;
+    return `[مستند: ${file.name} · ${meta}]${j.note ? ` (${j.note})` : ""}\n${j.text}`;
+  }
+  if (j.errorCode === "no_text") {
+    return `[ملف: ${file.name}] ما لقيناش نص فيه (${j.note ?? "ممكن تصاور ماسحة"}). قول للمستخدم يلصق النص ولا يصوّر الصفحات.`;
+  }
+  return `[ملف: ${file.name}] ما قدرناش نقراوه (${j.errorCode ?? "خطأ"}). ما تخترعش المحتوى — اطلب من المستخدم يلصق النص.`;
+}
+
+/** ملف كبير: كنقطّعوه لـ2.5MB و كنصيفطو جزء بجزء */
+async function extractBigFile(file: File, onProgress?: (pct: number) => void): Promise<Attachment> {
+  const id = (crypto.randomUUID?.() ?? `${Date.now()}${Math.random()}`).replace(/[^A-Za-z0-9]/g, "").slice(0, 40);
+  const total = Math.ceil(file.size / CHUNK_BYTES);
+  for (let i = 0; i < total; i++) {
+    const part = await sliceToBase64(file, i * CHUNK_BYTES, Math.min((i + 1) * CHUNK_BYTES, file.size));
+    const res = await fetch("/api/upload-chunk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uploadId: id, idx: i, data: part }),
+    });
+    const j = (await res.json().catch(() => ({}))) as { ok?: boolean; errorCode?: string };
+    if (!j.ok) throw new Error(j.errorCode ?? "chunk_failed");
+    onProgress?.(Math.round(((i + 1) / total) * 100));
+  }
+  const res = await fetch("/api/extract", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: file.name, uploadId: id }),
+  });
+  const j = (await res.json().catch(() => ({}))) as Parameters<typeof contentFromExtract>[1];
+  return {
+    name: file.name,
+    size: file.size,
+    type: file.type,
+    content: contentFromExtract(file, j).slice(0, 200_000),
+  };
+}
+
 async function extractFile(file: File): Promise<Attachment> {
   const isImage = file.type.startsWith("image/");
   let content = "";
@@ -112,14 +168,7 @@ async function extractFile(file: File): Promise<Attachment> {
         note?: string;
         errorCode?: string;
       };
-      if (j.text && j.text.length > 5) {
-        const meta = `${j.kind ?? "ملف"}${j.pages ? ` · ${j.pages} صفحة` : ""}${j.chars ? ` · ${j.chars} حرف` : ""}`;
-        content = `[مستند: ${file.name} · ${meta}]${j.note ? ` (${j.note})` : ""}\n${j.text}`;
-      } else if (j.errorCode === "no_text") {
-        content = `[ملف: ${file.name}] ما لقيناش نص فيه (${j.note ?? "ممكن تصاور ماسحة"}). قول للمستخدم يلصق النص ولا يصوّر الصفحات.`;
-      } else {
-        content = `[ملف: ${file.name}] ما قدرناش نقراوه (${j.errorCode ?? "خطأ"}). ما تخترعش المحتوى — اطلب من المستخدم يلصق النص.`;
-      }
+      content = contentFromExtract(file, j);
     } catch {
       try {
         content = await file.text();
@@ -133,7 +182,7 @@ async function extractFile(file: File): Promise<Attachment> {
     name: file.name,
     size: file.size,
     type: file.type,
-    content: content.startsWith("data:image/") ? content : content.slice(0, 150_000),
+    content: content.startsWith("data:image/") ? content : content.slice(0, 200_000),
   };
 }
 
@@ -146,6 +195,7 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [readingFile, setReadingFile] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
 
   useEffect(() => {
     const ta = taRef.current;
@@ -171,6 +221,7 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
     const files = e.target.files;
     if (!files || files.length === 0) return;
     setReadingFile(true);
+    setUploadPct(null);
     setAttachError(null);
     const problems: string[] = [];
     try {
@@ -190,12 +241,16 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
           if (guess[ext]) Object.defineProperty(file, "type", { value: guess[ext] });
         }
         // ⛔ السقف ديال السيرفر 18MB — نقولوها قبل ما نبعثو
-        if (file.size > 18_000_000) {
-          problems.push(`${file.name}: كبير بزاف (${Math.round(file.size / 1_000_000)}MB، السقف 18MB)`);
+        if (file.size > MAX_FILE_BYTES) {
+          problems.push(`${file.name}: كبير بزاف (${Math.round(file.size / 1_000_000)}MB، السقف 50MB)`);
           continue;
         }
         try {
-          added.push(await extractFile(file));
+          if (file.size > CHUNK_BYTES && !file.type.startsWith("image/")) {
+            added.push(await extractBigFile(file, (pct) => setUploadPct(pct)));
+          } else {
+            added.push(await extractFile(file));
+          }
         } catch {
           problems.push(`${file.name}: ما قدرناش نقراوه`);
         }
@@ -204,6 +259,7 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
       if (problems.length) setAttachError(problems.join(" · "));
     } finally {
       setReadingFile(false);
+      setUploadPct(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -242,7 +298,7 @@ export function Composer({ value, onChange, onSubmit, loading, serviceId, onServ
       {readingFile && (
         <div className="mb-2 flex items-center gap-2 rounded-lg border border-violet-500/20 bg-violet-500/5 px-2.5 py-1.5 text-xs font-medium text-violet-700 dark:text-violet-300">
           <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-violet-500 border-t-transparent" />
-          جارٍ قراءة الملف…
+          {uploadPct !== null ? `جارٍ رفع الملف… ${uploadPct}%` : "جارٍ قراءة الملف…"}
         </div>
       )}
       {attachError && (
