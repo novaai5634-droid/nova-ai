@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useApp } from "./AppProvider";
 import { AuthScreen } from "./AuthScreen";
 import { Composer } from "./Composer";
+import { SunIcon, MoonIcon, LogOutIcon, PlusIcon } from "./Icons";
 import { Home } from "./Home";
 import ImageEditTool from "./ImageEditTool";
 import { LogoMark } from "./Logo";
@@ -528,7 +529,7 @@ function Workspace({
         {/* ========================================================= */}
         {/* Universal Master Navbar (Visible on Desktop & Mobile)     */}
         {/* ========================================================= */}
-        <header className="flex items-center justify-between border-b border-slate-200/80 dark:border-white/[0.07] bg-white/85 dark:bg-[#0c0e17]/85 px-3.5 py-2.5 backdrop-blur-2xl z-20">
+        <header className="flex items-center justify-between gap-2 border-b border-slate-200/70 dark:border-white/[0.06] bg-white/90 dark:bg-[#0c0e17]/90 px-3 py-2 backdrop-blur-2xl z-20">
           {/* Start: Sidebar Toggle + Brand Logo */}
           <div className="flex items-center gap-2 md:gap-3">
             {/* Mobile Drawer Toggle Button */}
@@ -536,7 +537,7 @@ function Workspace({
               onClick={() => setDrawer(true)}
               aria-label={t("services")}
               title="فتح القائمة والمحادثات"
-              className="lg:hidden rounded-xl border border-slate-200/80 dark:border-white/10 p-2 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition cursor-pointer"
+              className="lg:hidden grid h-9 w-9 place-items-center rounded-xl border border-slate-200/70 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] active:scale-95 transition cursor-pointer"
             >
               <SidebarIcon className="w-4 h-4" />
             </button>
@@ -546,7 +547,7 @@ function Workspace({
               onClick={() => setSidebarOpen((v) => !v)}
               aria-label="تبديل الشريط الجانبي"
               title="إظهار/إخفاء السجل والأدوات"
-              className="hidden lg:flex items-center justify-center rounded-xl border border-slate-200/80 dark:border-white/10 p-2 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.05] transition cursor-pointer"
+              className="hidden lg:grid h-9 w-9 place-items-center rounded-xl border border-slate-200/70 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition cursor-pointer"
             >
               <SidebarIcon className="w-4 h-4" />
             </button>
@@ -568,7 +569,7 @@ function Workspace({
             <span className="h-4 w-px bg-slate-200 dark:bg-white/10 hidden md:inline" />
 
             {/* Active Mode/Engine Pill */}
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-violet-500/10 border border-violet-500/20 text-xs font-semibold text-violet-600 dark:text-violet-300">
+            <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-violet-500/10 border border-violet-500/20 text-xs font-semibold text-violet-600 dark:text-violet-300">
               <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
               <span className="leading-none text-xs">{service?.icon ?? "✦"}</span>
               <span className="truncate max-w-[120px] sm:max-w-none">{serviceName}</span>
@@ -584,7 +585,7 @@ function Workspace({
                 onChange={(e) => setLocale(e.target.value as Locale)}
                 aria-label={t("language")}
                 title="تغيير لغة الواجهة"
-                className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#111420] px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 outline-none focus:border-violet-500 cursor-pointer shadow-2xs"
+                className="h-9 rounded-xl border border-slate-200/70 dark:border-white/10 bg-white dark:bg-[#111420] ps-2 pe-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 outline-none focus:border-violet-500 cursor-pointer"
               >
                 {LOCALES.map((l) => (
                   <option key={l.id} value={l.id}>
@@ -599,16 +600,16 @@ function Workspace({
               onClick={toggleTheme}
               title={t("theme")}
               aria-label={t("theme")}
-              className="grid h-8 w-8 place-items-center rounded-xl border border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#111420] text-xs hover:bg-slate-100 dark:hover:bg-white/[0.06] transition cursor-pointer shadow-2xs"
+              className="grid h-9 w-9 place-items-center rounded-xl border border-slate-200/70 dark:border-white/10 bg-white dark:bg-[#111420] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] active:scale-95 transition cursor-pointer"
             >
-              {theme === "dark" ? "☀️" : "🌙"}
+              {theme === "dark" ? <SunIcon className="h-4 w-4" /> : <MoonIcon className="h-4 w-4" />}
             </button>
 
             <a
               href="/settings"
               title={t("settingsTitle")}
               aria-label={t("settingsTitle")}
-              className="grid h-8 w-8 place-items-center rounded-xl border border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#111420] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition cursor-pointer shadow-2xs"
+              className="grid h-9 w-9 place-items-center rounded-xl border border-slate-200/70 dark:border-white/10 bg-white dark:bg-[#111420] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] active:scale-95 transition cursor-pointer"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="3" />
@@ -621,14 +622,14 @@ function Workspace({
               onClick={() => resetTo(serviceId)}
               className="hidden sm:flex items-center gap-1 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 px-3 py-1.5 text-xs font-bold text-white shadow-xs hover:brightness-110 active:scale-95 transition cursor-pointer"
             >
-              <span>+</span>
+              <PlusIcon className="h-3.5 w-3.5" />
               <span>{t("newChat")}</span>
             </button>
 
             {/* User Avatar */}
             <span
               title={me.email}
-              className="grid h-8 w-8 place-items-center rounded-xl bg-gradient-to-br from-violet-600 to-cyan-500 text-xs font-extrabold text-white shadow-2xs select-none"
+              className="grid h-9 w-9 place-items-center rounded-full bg-gradient-to-br from-violet-600 to-cyan-500 text-xs font-extrabold text-white ring-1 ring-white/20 shadow-2xs select-none"
             >
               {me.name.trim().charAt(0).toUpperCase() || "N"}
             </span>
@@ -638,9 +639,9 @@ function Workspace({
               onClick={logout}
               title={t("logout")}
               aria-label={t("logout")}
-              className="flex items-center gap-1 rounded-xl border border-rose-200/80 dark:border-rose-900/40 bg-rose-50/60 dark:bg-rose-950/20 px-2.5 py-1.5 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/40 transition cursor-pointer shadow-2xs"
+              className="flex h-9 items-center gap-1.5 rounded-xl border border-rose-200/70 dark:border-rose-900/40 bg-rose-50/50 dark:bg-rose-950/20 px-2.5 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/40 active:scale-95 transition cursor-pointer"
             >
-              <span>🚪</span>
+              <LogOutIcon className="h-4 w-4" />
               <span className="hidden md:inline">{t("logout")}</span>
             </button>
           </div>

@@ -5,6 +5,7 @@ import { useApp } from "./AppProvider";
 import { LogoMark } from "./Logo";
 import { serviceText } from "@/lib/i18n";
 import { SERVICES } from "@/lib/services";
+import { STARTER_ICONS, SparkIcon } from "./Icons";
 import type { HistoryItem } from "@/lib/types";
 
 type Props = {
@@ -122,7 +123,7 @@ export function Home({ onPick, onPickPrompt, onOpen, history = [], children }: P
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-4xl px-4 py-8 md:py-14">
+      <div className="mx-auto max-w-3xl px-4 py-6 md:py-12">
         {/* Sleek Hero Header */}
         <div className="fade-up text-center">
           {/* Glowing Pill Badge */}
@@ -133,11 +134,11 @@ export function Home({ onPick, onPickPrompt, onOpen, history = [], children }: P
             <span className="font-normal opacity-90">{t("tagline")}</span>
           </div>
 
-          <div className="mx-auto w-fit mb-3">
-            <LogoMark size={56} className="drop-shadow-[0_10px_25px_rgba(139,92,246,0.3)]" />
+          <div className="mx-auto w-fit mb-2.5">
+            <LogoMark size={48} className="drop-shadow-[0_10px_25px_rgba(139,92,246,0.3)]" />
           </div>
 
-          <h1 className="text-3xl sm:text-4xl md:text-5xl font-black tracking-tight text-slate-900 dark:text-white leading-tight">
+          <h1 className="text-2xl sm:text-3xl md:text-4xl font-black tracking-tight text-slate-900 dark:text-white leading-tight">
             {greeting}
           </h1>
 
@@ -146,7 +147,7 @@ export function Home({ onPick, onPickPrompt, onOpen, history = [], children }: P
           </p>
 
           {/* Centered Composer Command Box */}
-          <div className="mx-auto mt-6 md:mt-8 max-w-3xl text-start">
+          <div className="mx-auto mt-5 md:mt-7 max-w-3xl text-start">
             {children}
           </div>
         </div>
@@ -174,26 +175,27 @@ export function Home({ onPick, onPickPrompt, onOpen, history = [], children }: P
         )}
 
         {/* 4 Professional Prompt Starter Cards */}
-        <div className="mt-6 md:mt-8 grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {starters.map((item, idx) => (
-            <button
-              key={item.id + idx}
-              onClick={() => onPickPrompt(item.id, item.prompt)}
-              className="glass-card glow-hover group flex flex-col items-start rounded-2xl p-4 text-start transition-all cursor-pointer"
-            >
-              <div className="flex items-center gap-2 mb-1.5">
-                <span className="grid h-7 w-7 place-items-center rounded-lg bg-slate-100 dark:bg-white/[0.06] text-sm">
-                  {item.icon}
+        <div className="mt-5 md:mt-6 grid grid-cols-2 gap-2 md:gap-2.5">
+          {starters.map((item, idx) => {
+            const Icon = STARTER_ICONS[item.id] ?? SparkIcon;
+            return (
+              <button
+                key={item.id + idx}
+                onClick={() => onPickPrompt(item.id, item.prompt)}
+                className="glass-card glow-hover group flex flex-col items-start gap-1.5 rounded-2xl p-3 md:p-3.5 text-start transition-all cursor-pointer active:scale-[0.98]"
+              >
+                <span className="grid h-8 w-8 place-items-center rounded-xl bg-violet-500/10 text-violet-500 ring-1 ring-violet-500/15 transition-colors group-hover:bg-violet-500/15 dark:text-violet-300">
+                  <Icon className="h-4 w-4" />
                 </span>
-                <span className="text-xs font-bold text-slate-900 dark:text-slate-100 group-hover:text-violet-500 dark:group-hover:text-violet-400 transition-colors">
+                <span className="text-[11.5px] md:text-xs font-bold leading-tight text-slate-900 dark:text-slate-100 group-hover:text-violet-500 dark:group-hover:text-violet-400 transition-colors">
                   {item.title}
                 </span>
-              </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2 leading-relaxed">
-                {item.prompt}
-              </p>
-            </button>
-          ))}
+                <p className="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 leading-relaxed">
+                  {item.prompt}
+                </p>
+              </button>
+            );
+          })}
         </div>
 
         {/* Modern Pills Row for Additional AI Modes */}

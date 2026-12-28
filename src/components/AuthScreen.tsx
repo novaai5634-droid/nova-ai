@@ -6,6 +6,7 @@ import { LogoMark } from "./Logo";
 import { LOCALES, isLocale, type Locale } from "@/lib/i18n";
 import { errorKey } from "@/lib/errors";
 import type { Me } from "@/lib/types";
+import { SunIcon, MoonIcon } from "./Icons";
 
 export function AuthScreen({ onAuth }: { onAuth: (user: Me) => void }) {
   const { t, locale, setLocale, theme, setTheme } = useApp();
@@ -97,7 +98,7 @@ export function AuthScreen({ onAuth }: { onAuth: (user: Me) => void }) {
           aria-label={t("theme")}
           className="grid h-8 w-8 place-items-center rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-[#0f121e]/80 text-xs backdrop-blur-lg transition hover:bg-slate-100 dark:hover:bg-white/[0.08] cursor-pointer"
         >
-          {theme === "dark" ? "☀️" : "🌙"}
+          {theme === "dark" ? <SunIcon className="h-4 w-4" /> : <MoonIcon className="h-4 w-4" />}
         </button>
       </div>
 

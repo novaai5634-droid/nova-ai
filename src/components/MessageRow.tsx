@@ -117,7 +117,7 @@ export function MessageRow({ m, onRetry }: { m: Msg; onRetry: (text: string) => 
       <div className="fade-up flex justify-start">
         <div
           dir="auto"
-          className="max-w-[85%] sm:max-w-[75%] rounded-2xl md:rounded-3xl rounded-ss-sm bg-gradient-to-br from-violet-600 via-indigo-600 to-indigo-700 px-4 py-3 text-[15px] leading-relaxed text-white shadow-md shadow-indigo-950/20 selection:bg-white/20"
+          className="max-w-[82%] sm:max-w-[72%] rounded-[20px] rounded-ss-[6px] bg-gradient-to-br from-violet-600 via-indigo-600 to-indigo-700 px-4 py-2.5 text-[14.5px] leading-relaxed text-white shadow-[0_8px_24px_-12px_rgba(67,56,202,0.8)] selection:bg-white/20"
         >
           {m.meta?.attachments && m.meta.attachments.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-1.5">
@@ -181,7 +181,7 @@ export function MessageRow({ m, onRetry }: { m: Msg; onRetry: (text: string) => 
   return (
     <div className="fade-up flex items-start gap-3">
       <div className="mt-1 shrink-0">
-        <div className="p-1 rounded-xl bg-slate-100 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/[0.08] shadow-xs">
+        <div className="p-1 rounded-2xl bg-gradient-to-br from-violet-500/15 to-cyan-500/10 ring-1 ring-violet-500/20 shadow-xs">
           <LogoMark size={24} />
         </div>
       </div>
@@ -203,7 +203,7 @@ export function MessageRow({ m, onRetry }: { m: Msg; onRetry: (text: string) => 
         )}
 
         <div
-          className={`rounded-2xl border px-4 py-3.5 sm:px-5 sm:py-4 shadow-xs ${
+          className={`rounded-[20px] rounded-ss-[6px] border px-4 py-3 sm:px-4.5 sm:py-3.5 shadow-xs ${
             m.error
               ? "border-rose-300/80 bg-rose-50/80 text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/20 dark:text-rose-300"
               : "border-slate-200/80 bg-white dark:border-white/[0.07] dark:bg-[#0f121e]/85"
