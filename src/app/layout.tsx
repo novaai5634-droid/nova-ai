@@ -1,9 +1,11 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import { cookies } from "next/headers";
+import Script from "next/script";
 import "./globals.css";
 import { AppProvider, type ResponseStyle, type Theme } from "@/components/AppProvider";
 import { ServiceWorker } from "@/components/ServiceWorker";
+import { PageView } from "@/components/PageView";
 import { DEFAULT_LOCALE, getDict, isLocale, type Locale } from "@/lib/i18n";
 
 export const metadata: Metadata = {
@@ -54,7 +56,10 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       <body className="min-h-dvh bg-slate-100 text-slate-900 antialiased dark:bg-[#0a0b10] dark:text-slate-100 selection:bg-violet-500/20 selection:text-violet-400"><script dangerouslySetInnerHTML={{ __html: "if('serviceWorker' in navigator){addEventListener('load',function(){navigator.serviceWorker.register('/sw.js',{scope:'/'}).catch(function(){})})}" }} />
         <AppProvider initialLocale={locale} initialTheme={theme} initialResponseStyle={responseStyle}>
           <ServiceWorker />
+          <PageView />
           {children}
+          {/* Vercel Web Analytics — سكريبت مباشر، بلا package زايد. كيخدم غير إلا فعّلتيه من الداشبورد. */}
+          <Script src="/_vercel/insights/script.js" strategy="afterInteractive" />
         </AppProvider>
       </body>
     </html>
