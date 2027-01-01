@@ -1,6 +1,8 @@
 import { db } from "@/db";
 import { sql } from "drizzle-orm";
 import { getSystemPoolStats } from "@/lib/ai";
+import { sharedCacheStats } from "@/lib/cache-shared";
+import { getUsageCounters } from "@/lib/usage";
 
 export const dynamic = "force-dynamic";
 
@@ -35,11 +37,16 @@ export async function GET(req: Request) {
   }
 
   const aiPool = getSystemPoolStats();
+  const cache = await sharedCacheStats();
+  // nova54: عدّادات التوكنات — بلا أسماء مزوّدين، أرقام فقط
+  const usage = getUsageCounters();
   return Response.json(
     {
       ok: dbOk,
       db: dbOk ? "connected" : "error",
       aiPool,
+      cache,
+      usage,
     },
     { status },
   );

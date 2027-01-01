@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { sharedCacheGet, sharedCacheSet } from "./cache-shared";
+import { countProviderCall, estimateMessagesTokens, estimateTokens, recordUsage } from "./usage";
 
 export type ChatMsg = { role: "system" | "user" | "assistant"; content: string };
 
@@ -19,6 +21,16 @@ export type Opts = {
   temperature?: number;
   noRetry?: boolean;
   skipCache?: boolean;
+  /** nova54: السقف ديال جواب هاد الطلب (متكيّف إلا ما تعطاش) */
+  maxTokens?: number;
+  /** nova54: نوع الخدمة (chat/search/code/deep/doc…) — كيوجّه اختيار السقف */
+  service?: string;
+  /** nova54: المستعمل — باش نعدّو التوكنات و السقف اليومي */
+  userId?: string;
+  /** nova54: مدة صلاحية الكاش (افتراضي 30 دقيقة) */
+  cacheTtlMs?: number;
+  /** nova54: بلوكي الكاش المشترك (Postgres) — للمستندات الطويلة و الصور */
+  noSharedCache?: boolean;
 };
 
 type ProviderCandidate = {
@@ -40,6 +52,47 @@ const COOLDOWN_DURATION_MS = 30_000; // 30s cooldown on 429/503/529 (كان 60s 
 const TIMEOUT_COOLDOWN_MS = 120_000; // مزوّد ضرب deadline → 2 min بعيد
 const SLOW_LATENCY_MS = 13_000; // أبطأ من هادا = كيتحبس 5 دقايق
 const SLOW_COOLDOWN_MS = 5 * 60_000;
+
+// nova54: كاش أطول (30 دقيقة) — الجوابات العامة ما كتبدّلش كل 20 دقيقة
+const CACHE_TTL_MS = Math.max(5, Number(process.env.AI_CACHE_TTL_MIN) || 30) * 60 * 1000;
+// nova54: جولة وحدة فـ الـcascade (كانو جوجتين + سطوب 6s). AI_CASCADE_ROUNDS=2 كيرجّع السلوك القديم.
+const CASCADE_ROUNDS = Math.min(Math.max(Number(process.env.AI_CASCADE_ROUNDS) || 1, 1), 2);
+// nova54: سقف التوكنات — نظّامة حقيقية: قصير/عادي/طويل/حد أقصى
+const MAX_TOKENS_HARD_CAP = Math.max(256, Number(process.env.AI_MAX_TOKENS_CAP) || 4096);
+
+/**
+ * nova54: سقف جواب متكيّف بدل 4096 ثابت للجميع.
+ * علاش: الجواب القصير ما كيحتاجش 4096 — كل توكن زايد كيتخلّص و كيطوّل الردّ.
+ * الأمثلة: «سلام» = 800 · سؤال عادي = 1600 · كود/مستند = 4096 · «بالتفصيل» = 4096.
+ */
+function resolveMaxTokens(messages: ChatMsg[], opts: Opts): number {
+  if (opts.maxTokens && opts.maxTokens > 0) return Math.min(opts.maxTokens, MAX_TOKENS_HARD_CAP);
+  const service = opts.service ?? "chat";
+  const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+  const q = lastUser.length;
+  const wantsLong = /(بالتفصيل|مفصل|مفصّل|بالتفصيل الممل|خطوة بخطوة|بالخطوات|اشرح لي بالتفصيل|مقال|تقرير|بحث كامل|شرح طويل|detailed|in depth|step by step|essay|long answer|thoroughly|explain fully|write an article)/i.test(lastUser);
+  const wantsShort = /(باختصار|بإيجاز|في جملة|قصير|سريع|بلا شرح|concise|briefly|short answer|in one line|tldr)/i.test(lastUser);
+
+  if (wantsShort) return Math.min(700, MAX_TOKENS_HARD_CAP);
+  if (service === "code" || service === "deep" || service === "doc") return MAX_TOKENS_HARD_CAP;
+  if (wantsLong) return MAX_TOKENS_HARD_CAP;
+  if (service === "translate") return Math.min(2200, MAX_TOKENS_HARD_CAP);
+  if (q <= 90) return Math.min(900, MAX_TOKENS_HARD_CAP);
+  if (q <= 320) return Math.min(1600, MAX_TOKENS_HARD_CAP);
+  return Math.min(2400, MAX_TOKENS_HARD_CAP);
+}
+
+/**
+ * nova54: توكنات حقيقية من المزوّد.
+ * كنخزّنوها فـ WeakMap على مصفوفة الرسائل نفسها (كل طلب عندو مصفوفة خاصة)
+ * ⇒ بلا ما نبدّلو توقيع الدوال و بلا ما تختلط الحسابات بين الطلبات.
+ */
+type AiUsage = { input: number; output: number };
+const usageByCall = new WeakMap<ChatMsg[], AiUsage>();
+
+function noteUsage(messages: ChatMsg[], usage: AiUsage | null): void {
+  if (usage && (usage.input > 0 || usage.output > 0)) usageByCall.set(messages, usage);
+}
 
 // In-memory circuit breaker cooldowns: candidateId -> timestamp when cooldown ends
 const cooldownMap = new Map<string, number>();
@@ -80,12 +133,19 @@ function getFromCache(key: string): string | null {
   return entry.content;
 }
 
-function saveToCache(key: string, content: string, ttlMs = 20 * 60 * 1000): void {
+function saveToCache(key: string, content: string, ttlMs = CACHE_TTL_MS): void {
   if (answerCache.size > 600) {
     const oldest = answerCache.keys().next().value;
     if (oldest) answerCache.delete(oldest);
   }
   answerCache.set(key, { content, expiresAt: Date.now() + ttlMs });
+}
+
+/** nova54: الكاش المشترك كيخزّن جوابات كبيرة — حدّدنا السقف باش ما نقرشوش الداتابيز. */
+function cacheablePromptSize(messages: ChatMsg[]): boolean {
+  // نص طويل (مستند/PDF/ملف) = تقريباً مستحيل يتعاود ⇒ ما نخزّنوهش
+  const total = messages.reduce((n, m) => n + m.content.length, 0);
+  return total > 0 && total <= 16_000;
 }
 
 function parseKeys(val: string | undefined): string[] {
@@ -444,7 +504,7 @@ async function callSingleCandidate(
 
     const payload: Record<string, unknown> = {
       model: candidate.model,
-      max_tokens: 4096,
+      max_tokens: resolveMaxTokens(messages, opts),
       messages: anthropicMessages,
     };
     if (systemPrompt) payload.system = systemPrompt;
@@ -452,6 +512,7 @@ async function callSingleCandidate(
       payload.temperature = opts.temperature;
     }
 
+    countProviderCall();
     const res = await fetch(candidate.url, {
       method: "POST",
       headers: {
@@ -490,7 +551,14 @@ async function callSingleCandidate(
 
     const data = (await res.json().catch(() => null)) as {
       content?: { type: string; text?: string }[];
+      usage?: { input_tokens?: number; output_tokens?: number };
     } | null;
+    if (data?.usage) {
+      noteUsage(messages, {
+        input: Number(data.usage.input_tokens ?? 0),
+        output: Number(data.usage.output_tokens ?? 0),
+      });
+    }
 
     const content = data?.content?.find((c) => c.type === "text")?.text?.trim();
     if (!content) {
@@ -506,11 +574,13 @@ async function callSingleCandidate(
   const payload: Record<string, unknown> = {
     model: candidate.model,
     messages,
+    max_tokens: resolveMaxTokens(messages, opts),
   };
   if (candidate.supportsTemperature && opts.temperature !== undefined) {
     payload.temperature = opts.temperature;
   }
 
+  countProviderCall();
   const res = await fetch(candidate.url, {
     method: "POST",
     headers: {
@@ -544,7 +614,14 @@ async function callSingleCandidate(
 
   const data = (await res.json().catch(() => null)) as {
     choices?: { message?: { content?: string | null } }[];
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
   } | null;
+
+  if (data?.usage) {
+    const input = Number(data.usage.prompt_tokens ?? 0);
+    const output = Number(data.usage.completion_tokens ?? 0);
+    if (input > 0 || output > 0) noteUsage(messages, { input, output });
+  }
 
   const content = data?.choices?.[0]?.message?.content?.trim();
   if (!content) {
@@ -741,11 +818,13 @@ export async function callAIStream(
         model: candidate.model,
         messages,
         stream: true,
+        max_tokens: resolveMaxTokens(messages, opts),
       };
       if (candidate.supportsTemperature && opts.temperature !== undefined) {
         payload.temperature = opts.temperature;
       }
 
+      countProviderCall();
       const res = await fetch(candidate.url, {
         method: "POST",
         headers: {
@@ -814,29 +893,56 @@ export async function callAIStream(
 }
 
 export async function callAI(messages: ChatMsg[], opts: Opts = {}): Promise<string> {
-  // 1. Instant Cache Check
+  const scope = opts.userId ?? "anon";
+  const ttl = opts.cacheTtlMs && opts.cacheTtlMs > 0 ? opts.cacheTtlMs : CACHE_TTL_MS;
+
+  // 1. كاش الذاكرة (L1) — فوري، 0 توكن
   const cacheKey = getCacheKey(messages);
   if (!opts.skipCache) {
     const cached = getFromCache(cacheKey);
     if (cached) {
-      if (DEBUG) console.log("[ai] Instant Cache Hit! (0 tokens used)");
+      if (DEBUG) console.log("[ai] L1 cache hit (0 tokens)");
+      void recordUsage({ scope, cacheHit: true, tokensIn: 0, tokensOut: 0 });
       return cached;
     }
   }
 
-  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  // 2. الكاش المشترك Postgres (L2) — كيخدم حتى إلا كانت النسخة جديدة (lambda آخر)
+  if (!opts.skipCache && !opts.noSharedCache && cacheablePromptSize(messages)) {
+    const shared = await sharedCacheGet(cacheKey);
+    if (shared) {
+      if (DEBUG) console.log("[ai] L2 shared cache hit (0 tokens)");
+      saveToCache(cacheKey, shared, ttl);
+      void recordUsage({ scope, cacheHit: true, tokensIn: 0, tokensOut: 0 });
+      return shared;
+    }
+  }
 
-  // 2. جولتين: إذا كل المزوّدين رجعو 429 فـ الجولة الأولى (حد الـ tokens/دقيقة)،
-  //    نستناو شوية ونعاودو — بزاف من الحالات كتنجح فـ الجولة الثانية.
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  const promptTokens = estimateMessagesTokens(messages);
+
+  const finish = (content: string): string => {
+    saveToCache(cacheKey, content, ttl);
+    if (!opts.noSharedCache && cacheablePromptSize(messages)) {
+      void sharedCacheSet(cacheKey, content, ttl).catch(() => undefined);
+    }
+    const real = usageByCall.get(messages);
+    void recordUsage({
+      scope,
+      tokensIn: real?.input ?? promptTokens,
+      tokensOut: real?.output ?? estimateTokens(content),
+    });
+    return content;
+  };
+
+  // 3. جولة وحدة فـ الـcascade (nova54). الجولة الثانية كانت كتضيّع 6 ثواني + حصة كاملة
+  //    على كل 429. AI_CASCADE_ROUNDS=2 كيرجّع السلوك القديم إلا احتجناه.
   let forceRetry = new Set<string>();
-  for (let round = 0; round < 2; round++) {
+  for (let round = 0; round < CASCADE_ROUNDS; round++) {
     const roundDeadline = round === 0 ? Math.min(deadline, Date.now() + 12_000) : deadline;
     const { content, rateLimited } = await runCascade(messages, opts, roundDeadline, forceRetry);
-    if (content) {
-      saveToCache(cacheKey, content);
-      return content;
-    }
-    if (round === 0) {
+    if (content) return finish(content);
+    if (round < CASCADE_ROUNDS - 1) {
       const left = deadline - Date.now();
       if (left < 10_000) break;
       if (DEBUG) console.warn(`[ai] كل المزوّدين طاحو (${rateLimited.length} rate-limit) — إعادة محاولة بعد 6s`);
@@ -845,7 +951,7 @@ export async function callAI(messages: ChatMsg[], opts: Opts = {}): Promise<stri
     }
   }
 
-  // 3. آخر حلّ: عاود جرّب 3 مزوّدين لي برّد أقرب — بدل ما نرجعو «مشغول» على المستعمل
+  // 4. إنقاذ: عاود جرّب 3 مزوّدين لي برّد أقرب — بدل ما نرجعو «مشغول» على المستعمل
   const rescue = getProviderCandidates()
     .map((c) => ({ c, until: cooldownMap.get(c.id) ?? 0 }))
     .sort((a, b) => a.until - b.until)
@@ -856,17 +962,15 @@ export async function callAI(messages: ChatMsg[], opts: Opts = {}): Promise<stri
       if (DEBUG) console.log(`[ai] Last-resort retry: ${c.name}`);
       const r = await callSingleCandidate(c, messages, opts, REQUEST_TIMEOUT_MS);
       reward(c.id);
-      saveToCache(cacheKey, r);
-      return r;
+      return finish(r);
     } catch {
       /* كمل للّي مورا */
     }
   }
 
-  // 4. Fallback to public free endpoint
+  // 5. آخر حلّ: نقطة عمومية مجانية
   const fallbackResult = await callPublicFallback(messages);
-  saveToCache(cacheKey, fallbackResult);
-  return fallbackResult;
+  return finish(fallbackResult);
 }
 
 /**

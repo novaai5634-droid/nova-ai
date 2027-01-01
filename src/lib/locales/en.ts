@@ -120,6 +120,7 @@ export const en: Dict = {
     errBadRequest: "Invalid request.",
     errNotFound: "Not found.",
     errTooLong: "The message is too long.",
+    errDailyCap: "You reached today's limit. Your quota resets at 00:00 UTC.",
     errUnknownService: "Unknown service.",
     authEmailTaken: "This email is already registered.",
     authBadCredentials: "Wrong email or password.",

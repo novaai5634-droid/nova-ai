@@ -103,6 +103,7 @@ export const fr: Patch = {
     errBadRequest: "Requête invalide.",
     errNotFound: "Introuvable.",
     errTooLong: "Le message est trop long.",
+    errDailyCap: "Vous avez atteint la limite du jour. Le quota se réinitialise à 00:00 UTC.",
     errUnknownService: "Service inconnu.",
     authEmailTaken: "Cet e-mail est déjà enregistré.",
     authBadCredentials: "E-mail ou mot de passe incorrect.",

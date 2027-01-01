@@ -91,6 +91,7 @@ export const it: Patch = {
     errBadRequest: "Richiesta non valida.",
     errNotFound: "Non trovato.",
     errTooLong: "Il messaggio è troppo lungo.",
+    errDailyCap: "Hai raggiunto il limite di oggi. La quota si azzera alle 00:00 UTC.",
     errUnknownService: "Servizio sconosciuto.",
     authEmailTaken: "Questa email è già registrata.",
     authBadCredentials: "Email o password errati.",

@@ -87,6 +87,7 @@ export const ru: Patch = {
     errBadRequest: "Неверный запрос.",
     errNotFound: "Не найдено.",
     errTooLong: "Сообщение слишком длинное.",
+    errDailyCap: "Вы достигли дневного лимита. Квота сбрасывается в 00:00 UTC.",
     errUnknownService: "Неизвестный сервис.",
     authEmailTaken: "Эта почта уже зарегистрирована.",
     authBadCredentials: "Неверная почта или пароль.",

@@ -103,6 +103,9 @@ import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { conversations, messages, type MessageMeta } from "@/db/schema";
 import { AIError, callAI, callAIStream, type ChatMsg } from "@/lib/ai";
+import { checkDailyCap, countReview, countTruncated, recordUsage } from "@/lib/usage";
+import { needsReview } from "@/lib/ai-reviewer";
+import { trimHistory } from "@/lib/history";
 import { liveSearch, needsLiveData } from "@/lib/search-live";
 import { isLongDocument } from "@/lib/chunk";
 import { runDocumentQA, splitDocAndQuery } from "@/lib/documents";
@@ -433,9 +436,10 @@ async function generate(
       ...history.slice(0, -1).slice(-4),
       { role: "user", content: `${text}\n\nنتائج البحث:\n${ctx}` },
     ];
+    const callOpts = { temperature: 0.1, service, userId };
     const raw = onDelta
-      ? await callAIStream(msgs, { temperature: 0.1 }, onDelta)
-      : await callAI(msgs, { temperature: 0.1 });
+      ? await callAIStream(msgs, callOpts, onDelta)
+      : await callAI(msgs, callOpts);
     return {
       content: enforceContract(service, guardInjection(text, plainMath(raw), isArabic(text) ? "ar" : "en"), text),
       meta: { sources: allResults },
@@ -443,13 +447,20 @@ async function generate(
   }
 
   const genMsgs: ChatMsg[] = [{ role: "system", content: systemFinal }, ...history];
-  const genOpts = { temperature: service === "code" || service === "translate" ? 0.1 : 0.2 };
+  const genOpts = {
+    temperature: service === "code" || service === "translate" ? 0.1 : 0.2,
+    service,
+    userId,
+    // المستندات: محتوى شخصي و طويل ⇒ ما نكاشّيوهش فـ الداتابيز المشتركة
+    noSharedCache: service === "doc",
+  };
   const raw = onDelta ? await callAIStream(genMsgs, genOpts, onDelta) : await callAI(genMsgs, genOpts);
   return {
     content: enforceContract(service, guardInjection(text, plainMath(raw), isArabic(text) ? "ar" : "en"), text),
     meta: options.mode ? { mode: options.mode } : null,
   };
 }
+
 
 export async function POST(req: Request) {
   const user = await getCurrentUser();
@@ -471,6 +482,24 @@ export async function POST(req: Request) {
   if (!text) return NextResponse.json({ errorCode: "bad_request" }, { status: 400 });
   const LEN_LIMIT = requested === "doc" ? 200_000 : 8_000;
   if (text.length > LEN_LIMIT) return NextResponse.json({ errorCode: "too_long" }, { status: 400 });
+
+  // nova54: سقف يومي لكل مستعمل — كيحمي الحصة المشتركة من الإحراق بمستعمل واحد.
+  // إلا فات ⇒ 429 واضح بدل ما نحنقو المزوّدين و نضيّعو وقت الجميع.
+  const cap = await checkDailyCap(user.id);
+  if (!cap.ok) {
+    countTruncated();
+    return NextResponse.json(
+      {
+        errorCode: "daily_cap",
+        reason: cap.reason,
+        requests: cap.requests,
+        limitRequests: cap.limitRequests,
+        tokens: cap.tokens,
+        limitTokens: cap.limitTokens,
+      },
+      { status: 429, headers: { "Retry-After": "3600" } },
+    );
+  }
 
   let service = requested === "auto" ? routeAuto(text) : requested;
   // حتى إلا اختار المستخدم «محادثة»، ما نخلّيوهش يخترع أرقام على حاجة متغيّرة
@@ -567,9 +596,11 @@ export async function POST(req: Request) {
     .where(eq(messages.conversationId, conversationId))
     .orderBy(desc(messages.createdAt))
     .limit(12);
-  const history: ChatMsg[] = recent
-    .reverse()
-    .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.content.slice(0, 6000) }));
+  const history: ChatMsg[] = trimHistory(
+    recent
+      .reverse()
+      .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.content.slice(0, 6000) })),
+  );
   // The stored user message keeps only the visible text; pass extracted attachment
   // content to the model for this turn without duplicating it in saved history.
   if (body.attachments?.length && history.length > 0 && history[history.length - 1].role === "user") {
@@ -683,7 +714,16 @@ export async function POST(req: Request) {
       }
     }
 
-    if (service !== "image" && process.env.AI_REVIEWER_API_KEY) {
+    // nova54: المراجعة الثانية ماشي لكل سؤال — غير إلا كانت كتزيد قيمة
+    // (سؤال حسّاس: أرقام/مالي/طبي/قانوني، ولا جواب مبني على مصادر).
+    const wantsReview = needsReview({
+      question: text,
+      draft: content,
+      hasSources: Boolean(generated.meta?.sources?.length),
+      service,
+    });
+    countReview(wantsReview);
+    if (service !== "image" && wantsReview && process.env.AI_REVIEWER_API_KEY) {
       const review = await reviewDraft({
         question: text,
         draft: content,
@@ -707,6 +747,7 @@ export async function POST(req: Request) {
       .values({ conversationId, role: "assistant", content, meta: finalMeta })
       .returning();
     await db.update(conversations).set({ updatedAt: new Date() }).where(eq(conversations.id, conversationId));
+    void recordUsage({ scope: user.id, answered: true });
     return NextResponse.json({
       conversationId,
       userMessage: userRow,

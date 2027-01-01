@@ -91,6 +91,7 @@ export const de: Patch = {
     errBadRequest: "Ungültige Anfrage.",
     errNotFound: "Nicht gefunden.",
     errTooLong: "Die Nachricht ist zu lang.",
+    errDailyCap: "Du hast das Tageslimit erreicht. Das Kontingent wird um 00:00 UTC zurückgesetzt.",
     errUnknownService: "Unbekannter Dienst.",
     authEmailTaken: "Diese E-Mail ist bereits registriert.",
     authBadCredentials: "E-Mail oder Passwort falsch.",

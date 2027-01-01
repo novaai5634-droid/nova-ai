@@ -120,6 +120,7 @@ export const ar: Patch = {
     errBadRequest: "طلب غير صالح.",
     errNotFound: "غير موجود.",
     errTooLong: "الرسالة طويلة جدًا.",
+    errDailyCap: "وصلت للسقف اليومي ديالك. الحصة كترجع ليلة 00:00 UTC (01:00 بتوقيت المغرب) — ولا جرّب تولّي غدّا.",
     errUnknownService: "خدمة غير معروفة.",
     authEmailTaken: "هذا البريد مسجّل بالفعل.",
     authBadCredentials: "البريد أو كلمة المرور غير صحيحة.",

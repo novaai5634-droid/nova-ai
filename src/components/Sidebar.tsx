@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useApp } from "./AppProvider";
 import { LogoFull } from "./Logo";
+import { LogOutIcon, MoonIcon, SunIcon } from "./Icons";
 import { LOCALES, serviceText, type Locale } from "@/lib/i18n";
 import { SERVICES, SERVICE_MAP } from "@/lib/services";
 import type { HistoryItem, Me } from "@/lib/types";
@@ -260,7 +261,7 @@ export function Sidebar({
             aria-label={t("theme")}
             className="grid h-7 w-7 place-items-center rounded-lg border border-slate-200 dark:border-white/10 text-xs hover:bg-slate-100 dark:hover:bg-white/[0.06] transition cursor-pointer"
           >
-            {theme === "dark" ? "☀️" : "🌙"}
+            {theme === "dark" ? <SunIcon className="h-4 w-4" /> : <MoonIcon className="h-4 w-4" />}
           </button>
         </div>
 
@@ -341,7 +342,7 @@ export function Sidebar({
           onClick={onLogout}
           className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-300/70 dark:border-rose-900/50 bg-rose-50/70 dark:bg-rose-950/25 px-3 py-2 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/40 transition cursor-pointer shadow-xs"
         >
-          <span>🚪</span>
+          <LogOutIcon className="h-3.5 w-3.5" />
           <span>{t("logout")}</span>
         </button>
       </div>

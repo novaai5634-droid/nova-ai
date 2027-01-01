@@ -3,6 +3,7 @@ const ERROR_KEYS: Record<string, string> = {
   bad_request: "errBadRequest",
   not_found: "errNotFound",
   too_long: "errTooLong",
+  daily_cap: "errDailyCap",
   unknown_service: "errUnknownService",
   rate_limit: "errRateLimit",
   failed: "errFailed",

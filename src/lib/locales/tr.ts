@@ -91,6 +91,7 @@ export const tr: Patch = {
     errBadRequest: "Geçersiz istek.",
     errNotFound: "Bulunamadı.",
     errTooLong: "Mesaj çok uzun.",
+    errDailyCap: "Günlük sınıra ulaştın. Kota 00:00 UTC'de sıfırlanır.",
     errUnknownService: "Bilinmeyen hizmet.",
     authEmailTaken: "Bu e-posta zaten kayıtlı.",
     authBadCredentials: "E-posta veya şifre yanlış.",

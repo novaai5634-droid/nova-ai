@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useApp, type ResponseStyle } from "./AppProvider";
 import { LogoMark } from "./Logo";
+import { MoonIcon, SunIcon } from "./Icons";
 import { LOCALES, isLocale, type Locale } from "@/lib/i18n";
 import type { Me } from "@/lib/types";
 
@@ -222,7 +223,10 @@ export default function SettingsClient() {
                           : "border-slate-200/80 bg-white/60 text-slate-600 hover:bg-slate-50 dark:border-white/10 dark:bg-white/[0.02] dark:text-slate-300 dark:hover:bg-white/[0.05]"
                       }`}
                     >
-                      {item === "light" ? `☀️ ${t("light")}` : `🌙 ${t("dark")}`}
+                      <span className="inline-flex items-center justify-center gap-1.5">
+                        {item === "light" ? <SunIcon className="h-4 w-4" /> : <MoonIcon className="h-4 w-4" />}
+                        {item === "light" ? t("light") : t("dark")}
+                      </span>
                     </button>
                   ))}
                 </div>

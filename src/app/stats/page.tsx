@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { dailyStats, topCountries, topDevices, topPaths, totals } from "@/lib/visits";
+import { getUsageStats } from "@/lib/usage";
 
 export const dynamic = "force-dynamic";
 
@@ -77,6 +78,7 @@ export default async function StatsPage({
     topPaths(days),
   ]);
 
+  const usage = await getUsageStats(days);
   const maxViews = Math.max(1, ...rows.map((r) => r.views));
 
   return (
@@ -106,6 +108,75 @@ export default async function StatsPage({
           <div style={small}>من التطبيق (APK)</div>
           <div style={big}>{all.appVisitors}</div>
           <div style={small}>{all.webVisitors} من الويب</div>
+        </div>
+      </div>
+
+      {/* nova54: استهلاك التوكنات — منين كيتم الحرق بالضبط */}
+      <h2 style={{ fontSize: 16, color: "#cbd9ea", margin: "0 0 8px" }}>التوكنات (تقديري)</h2>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginBottom: 12 }}>
+        <div style={card}>
+          <div style={small}>طلبات فـ آخر {days} يوم</div>
+          <div style={big}>{usage.total.requests}</div>
+          <div style={small}>{usage.total.answered} بجواب</div>
+        </div>
+        <div style={card}>
+          <div style={small}>جوابات من الكاش (0 توكن)</div>
+          <div style={big}>{usage.total.cacheHits}</div>
+          <div style={small}>
+            {usage.total.requests > 0
+              ? `${Math.round((usage.total.cacheHits / usage.total.requests) * 100)}% من الطلبات`
+              : "—"}
+          </div>
+        </div>
+        <div style={card}>
+          <div style={small}>توكنات داخلة</div>
+          <div style={big}>{usage.total.tokensIn.toLocaleString("en-US")}</div>
+          <div style={small}>مدخلات (برومبت + تاريخ)</div>
+        </div>
+        <div style={card}>
+          <div style={small}>توكنات خارجة</div>
+          <div style={big}>{usage.total.tokensOut.toLocaleString("en-US")}</div>
+          <div style={small}>جوابات الموديل</div>
+        </div>
+      </div>
+      <div style={{ ...card, marginBottom: 26 }}>
+        <div style={{ ...small, fontWeight: 700, color: "#cbd9ea", marginBottom: 8 }}>
+          {usage.available ? "من الداتابيز (مشترك بين كل النسخ)" : "الداتابيز ماشي متوفرة — هاد الأرقام من نسخة وحدة"}
+        </div>
+        {usage.days.length === 0 ? (
+          <div style={small}>مازال ما كاين حتى طلب مسجّل.</div>
+        ) : (
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead>
+                <tr>
+                  <th style={th}>النهار</th>
+                  <th style={th}>طلبات</th>
+                  <th style={th}>من الكاش</th>
+                  <th style={th}>توكنات داخلة</th>
+                  <th style={th}>خارجة</th>
+                  <th style={th}>المجموع</th>
+                </tr>
+              </thead>
+              <tbody>
+                {usage.days.map((d) => (
+                  <tr key={d.day}>
+                    <td style={{ ...td, fontFamily: "ui-monospace, monospace" }}>{d.day}</td>
+                    <td style={td}>{d.requests}</td>
+                    <td style={td}>{d.cacheHits}</td>
+                    <td style={td}>{d.tokensIn.toLocaleString("en-US")}</td>
+                    <td style={td}>{d.tokensOut.toLocaleString("en-US")}</td>
+                    <td style={{ ...td, fontWeight: 700 }}>{d.tokens.toLocaleString("en-US")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div style={{ ...small, marginTop: 10, lineHeight: 1.8 }}>
+          هاد النسخة (lambda حالياً): {usage.counters.requests} طلب · {usage.counters.cacheHits} من الكاش ·{" "}
+          {usage.counters.providerCalls} نداء مزوّد · مراجعة ثانية: {usage.counters.reviewed} (تخطّينا{" "}
+          {usage.counters.reviewSkipped}) · وقفنا {usage.counters.truncated} على السقف اليومي.
         </div>
       </div>
 
